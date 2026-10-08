@@ -1,11 +1,14 @@
 # Innovation in BI : cycles de perçage
 
 Stockage des exports de cycles de perçage dans Supabase, dépôt et tableaux de bord
-dans une seule page web.
+dans une seule page web, et une app de bureau (Electron) : le poste de perçage, où un
+modèle demande à l'opérateur de vérifier les trous à risque.
 
 ```
 site/           → le site publié par Netlify à chaque push (Astro) : landing à la racine, app sous /app/
-app/            → l'app (une seule page : index.html), recopiée dans le site au build
+app/            → l'app (une seule page : index.html), recopiée dans le site au build ;
+                  modele.js et poste.js : poste de perçage, chargés par l'app de bureau seulement
+desktop/        → l'app de bureau Electron (poste de perçage + toute l'analyse de app/)
 supabase/       → base : schema_complet.sql (base neuve) et migrations/ (historique)
 scripts/        → outils en ligne de commande (import en masse, données synthétiques)
 donnees/        → fichier_ano.xls (export réel anonymisé) et synthetiques/ (600 cycles)
@@ -74,6 +77,92 @@ Retirer quelqu'un : `delete from public.utilisateur_autorise where email = '…'
   l'ordre de première utilisation ; le champ « Recette » sert aussi de filtre partout.
 - **Tableau de bord / Cycle / Données** : lus en base (`v_cycle_resume`, mesures à la
   demande), filtres, graphiques configurables, export CSV.
+
+## L'app de bureau (`desktop/`) : poste de perçage
+
+Une app Electron, présentée comme branchée aux perceuses. Elle reprend toute la page
+(`app/index.html`) et ajoute deux onglets, **Poste de perçage** (ouvert au démarrage) et
+**Modèle**. Les rapports du groupe (`reports/`) montrent qu'un trou raté coûte surtout
+quand on le découvre tard : le poste demande une vérification humaine au moment du perçage,
+et Desoutter veut un humain dans la boucle.
+
+**Lancer** (Node 22) :
+
+```bash
+cd desktop && npm install
+npm start              # projet Supabase du .env racine (synthétique)
+npm run start:prod     # projet de desktop/../.env.prod : les vraies données
+```
+
+`.env.prod` (à la racine, jamais versionné) contient `SUPABASE_URL` et `SUPABASE_KEY` (clé
+publishable ou anon) de la prod. L'app refuse une clé secrète, comme le build Netlify, et
+ne transmet à la page que l'URL et la clé publique. Elle sert la page en local
+(`app://poste`), avec ses bibliothèques (Plotly, supabase-js) : seule la base passe par le
+réseau.
+
+**En prod, une fois** : appliquer `supabase/migrations/20261008000000_verdict_trou.sql` dans
+l'éditeur SQL. Sans elle, le poste fonctionne, mais les verdicts restent sur l'ordinateur
+et repartent quand la table existe.
+
+**Poste de perçage.** Un trou arrive de deux façons :
+- **Brancher un dossier…** : le dossier où la perceuse écrit un fichier par cycle (partage
+  réseau, ou dossier local pour la démo). Chaque nouveau fichier est lu, tracé et jugé.
+  Le nom du dossier d'essai (« DT00012 - acme foret Ø8.5 ») donne l'outil, comme au dépôt.
+- **Rejouer un perçage** : un cycle de la base, tracé en accéléré (au hasard, un trou que
+  le modèle signale, un trou sans alerte, ou le suivant dans l'ordre).
+
+Les courbes se tracent face à la **référence** : la médiane des trous antérieurs de la même
+recette avec le même outil. À la sortie de l'outil, le modèle dit s'il faut vérifier le trou,
+et pourquoi (« Couche 3 · couple max +4,1 écarts types »). Si oui, l'opérateur répond par un
+des trois boutons, ou par les touches 1, 2 et 3 :
+- **Trou conforme** ;
+- **Trou non conforme, à reprendre** ;
+- **Escalader au contrôle qualité**.
+
+Le verdict part en base (table `verdict_trou`, fonction `enregistrer_verdict`) et sert
+d'étiquette pour réentraîner le modèle. Le modèle ne déclare jamais un trou conforme : sans
+alerte, la carte dit « contrôle habituel par échantillonnage ».
+
+Une vérification est demandée pour l'une de ces raisons :
+
+| Motif | Quand |
+|---|---|
+| Premier article | moins de 10 trous antérieurs pour cette recette avec cet outil |
+| Cycle interrompu ou refusé | bouton d'arrêt, sécurité, casse, ou « Cycle OK » faux : c'est une règle, pas le modèle |
+| Écart extrême | plus de 6 écarts types de dépassement, ou couche trop mince |
+| Le modèle juge le trou à risque | score au-dessus du seuil |
+| Contrôle par échantillonnage | 2 % des trous sans alerte, tirés au hasard, pour mesurer ce que le modèle laisse passer |
+
+**Modèle** (`app/modele.js`, fonctions pures testées sous Node) :
+- **v0, score d'écart** : il fonctionne sans étiquettes. Il retient le plus grand dépassement
+  de la référence, en écarts types, et alerte au-delà d'un budget d'alertes (3 % par défaut).
+- **v1, régression logistique** : elle apprend des verdicts, ou de la vérité terrain jointe
+  pour les données synthétiques (`verite_terrain.csv`, à glisser dans l'app).
+- **Évaluation** : chaque essai est laissé de côté à son tour, puis on mesure le rappel, la
+  précision et les fausses alertes pour 1 000 trous, avec leurs intervalles de confiance.
+- **Seuil** : c'est celui qui coûte le moins, avec les coûts des rapports (contrôle 4 €,
+  reprise au poste 167 €, trou découvert en aval 835 €), sous un plafond de fausses alertes.
+- **Cibles affichées** : F1 ≥ 0,90 et au plus 5 fausses alertes pour 1 000 trous.
+- **Résultat sur le synthétique** : F1 ≈ 0,65 pour les deux modèles, AUC hors pli ≈ 0,90.
+
+« Utiliser au poste » fixe le modèle du poste. Il est gardé sur l'ordinateur, avec son
+empreinte, qui est notée sur chaque verdict.
+
+**Simuler une perceuse** pour la démo, dans un second terminal, après avoir branché le
+même dossier au poste :
+
+```bash
+npm run perceuse -- ~/Desktop/perceuse --essai "DT00012 - acme foret Ø8.5" --intervalle 8 --nombre 10
+```
+
+Par défaut, elle rejoue les exports de `donnees/synthetiques/`. Avec
+`--source donnees/fichier_ano.xls`, elle rejoue l'export réel anonymisé.
+
+**Tests** :
+- `npm test` : le modèle et la lecture d'un export par le worker de la page ;
+- `npm run e2e` : l'app complète sur le projet du `.env` (compte de test : connexion, rejeu,
+  verdict en base, perceuse branchée, onglet Modèle, aucune violation de CSP). Le test laisse
+  1 ou 2 verdicts du compte de test dans `verdict_trou`.
 
 ## Scripts
 

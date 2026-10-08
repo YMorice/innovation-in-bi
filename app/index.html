@@ -2951,6 +2951,14 @@ async function exCurve(r) {
   if (EX.sigCache.size > 60) EX.sigCache.delete(EX.sigCache.keys().next().value);
   return c;
 }
+// Signature médiane de courbes ramenées à la profondeur (exCurve) : par pas de profondeur
+// présent dans au moins la moitié des courbes. Sert aussi de référence au poste de perçage.
+function medianCurve(curves) {
+  const parX = new Map();
+  for (const c of curves) c.x.forEach((x, j) => { if (!parX.has(x)) parX.set(x, { tq: [], th: [] }); parX.get(x).tq.push(c.tq[j]); parX.get(x).th.push(c.th[j]); });
+  const xs = [...parX.keys()].filter((x) => parX.get(x).tq.length >= curves.length / 2).sort((a, b) => a - b);
+  return { x: xs, tq: xs.map((x) => medianOf(parX.get(x).tq)), th: xs.map((x) => medianOf(parX.get(x).th)) };
+}
 function exDrawSignature(el, T) {
   const { curves } = EX.sig;
   const lc = curves.map((x) => x.r.head_local_counter_1).filter(estNum), lo = Math.min(...lc), hi = Math.max(...lc);
@@ -2965,12 +2973,9 @@ function exDrawSignature(el, T) {
         customdata: c.x.map(() => [r.key]), line: { color, width: 1.25 }, hovertemplate: "%{y:.2f} A<extra>" + esc(nom) + "</extra>" });
     }
   });
-  // signature médiane : par pas de profondeur présent dans au moins la moitié des cycles
-  const parX = new Map();
-  for (const { c } of curves) c.x.forEach((x, j) => { if (!parX.has(x)) parX.set(x, { tq: [], th: [] }); parX.get(x).tq.push(c.tq[j]); parX.get(x).th.push(c.th[j]); });
-  const xs = [...parX.keys()].filter((x) => parX.get(x).tq.length >= curves.length / 2).sort((a, b) => a - b);
+  const med = medianCurve(curves.map((x) => x.c));
   for (const [k, ax] of [["tq", "y"], ["th", "y2"]]) {
-    traces.push({ type: "scatter", mode: "lines", x: xs, y: xs.map((x) => medianOf(parX.get(x)[k])), yaxis: ax, name: "Signature médiane", legendgroup: "med", showlegend: ax === "y",
+    traces.push({ type: "scatter", mode: "lines", x: med.x, y: med[k], yaxis: ax, name: "Signature médiane", legendgroup: "med", showlegend: ax === "y",
       line: { color: T.text, width: 2.5 }, hovertemplate: "%{y:.2f} A<extra>médiane</extra>" });
   }
   const L = baseLayout({ hovermode: "x unified", margin: { l: 56, r: 12, t: 34, b: 44 } });
@@ -2981,6 +2986,9 @@ function exDrawSignature(el, T) {
 }
 
 // ---------------------------------------------------------------- navigation et rendu
+// Onglets ajoutés par un script chargé après la page (app Electron : poste.js). Sur le web,
+// le registre reste vide. Entrée : { section: "#tab-…", rendre(), sansDonnees, filtres }.
+const ONGLETS = {};
 function setTab(tab) {
   if (tab === "depot" && !DEPOT_OUVERT) tab = "dash";
   S.tab = tab;
@@ -2992,6 +3000,8 @@ $("#tabs").addEventListener("click", (e) => { const t = e.target.closest("button
 document.querySelectorAll("[data-goto]").forEach((b) => (b.onclick = () => setTab(b.dataset.goto)));
 function renderCurrent() {
   if (S.tab === "depot") { depot.render(); if (!depot.journalLoaded) depot.loadJournal(); return; }
+  const o = ONGLETS[S.tab];
+  if (o) { if (o.sansDonnees || S.rows.length) o.rendre(); return; }
   if (!S.rows.length) return;
   if (S.tab === "explo") renderExplo();
   if (S.tab === "dash") { renderKpis(); renderDash(); }
@@ -3015,10 +3025,11 @@ function refresh(rebuild = true) {
 }
 // Les onglets restent visibles même base vide : le dépôt doit rester accessible.
 function setTabVisibility() {
-  const has = S.rows.length > 0, depotTab = S.tab === "depot";
+  const has = S.rows.length > 0, depotTab = S.tab === "depot", o = ONGLETS[S.tab];
   $("#tabs").hidden = false;
-  $("#filters").hidden = !has || depotTab;
-  $("#empty").hidden = has || depotTab;
+  $("#filters").hidden = !has || depotTab || (o && !o.filtres);
+  $("#empty").hidden = has || depotTab || (o && o.sansDonnees);
+  for (const [id, x] of Object.entries(ONGLETS)) $(x.section).hidden = S.tab !== id || (!x.sansDonnees && !has);
   $("#tab-depot").hidden = !depotTab;
   $("#tab-explo").hidden = !has || S.tab !== "explo";
   $("#tab-dash").hidden = !has || S.tab !== "dash";

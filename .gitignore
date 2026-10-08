@@ -13,6 +13,7 @@
 !/scripts/
 !/donnees/
 !/archives/
+!/desktop/
 
 # Secrets et réglages personnels
 .env

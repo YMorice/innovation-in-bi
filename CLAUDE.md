@@ -45,8 +45,30 @@ Mode d'emploi pour Yann : `README.md`.
   Déploiement : **par Git uniquement**, chaque push sur `main` republie le site. Le
   `netlify.toml` racine fixe `base = "site"` (sans lui, Netlify publierait la racine du
   dépôt). Ne plus lancer `netlify deploy` ni glisser-déposer : le push suivant l'écraserait.
+- `desktop/` : **l'app de bureau Electron** (`npm start` : projet du `.env` ; `npm run
+  start:prod` : `../.env.prod`, non versionné). `main.js` sert `app/` sous `app://poste`
+  (contexte sécurisé, CSP stricte : scripts `self` + empreintes des scripts en ligne),
+  remplace les 3 adresses CDN de `index.html` par les copies de `node_modules` (Plotly en
+  version « strict », sans `eval`), injecte `modele.js` et `poste.js` avant `</body>`, et sert
+  `config.js` en mémoire via `resoudreConfig()` de `app/build-config.js` (même refus des clés
+  secrètes que Netlify). `preload.js` expose `window.poste` (dossier de la perceuse surveillé
+  par interrogation régulière, fichiers transmis à la page). `simuler-perceuse.js` écrit des
+  exports dans ce dossier pour la démo. Tests : `npm test` (modèle, parité avec le worker de
+  la page), `npm run e2e` (Playwright sur le projet du `.env`, compte de test).
+  Si `index.html` change d'adresse CDN, mettre à jour `CDN` dans `main.js` (le démarrage échoue sinon).
+- `app/modele.js` (UMD, fonctions pures, testé sous Node) et `app/poste.js` (onglets **Poste
+  de perçage** et **Modèle**) : chargés **seulement par Electron** ; le site ne les recopie
+  pas. `index.html` n'a que des points d'accroche inertes sur le web : registre `ONGLETS`
+  (lu par `renderCurrent` et `setTabVisibility`) et `medianCurve()`. Humain dans la boucle,
+  exigé par Desoutter : le modèle dit s'il faut vérifier un trou, l'opérateur répond par 3
+  boutons, et le verdict part en base par la RPC `enregistrer_verdict`. Référence causale :
+  trous antérieurs, même recette, même outil (essai, sinon tête). Un cycle interrompu est
+  signalé par une règle, jamais par le modèle. Ne jamais afficher « validé automatiquement ».
+  Les rapports et notes du groupe (`reports/`, `research_notes/`, hors dépôt) donnent les
+  coûts et les cibles repris par l'onglet Modèle.
 - `supabase/migrations/` : schéma (tables en `public`), `import_cycle`, accès sur invitation,
-  vue de résumé, `deposer_cycle`, essais. L'essai (code DT, fournisseur, désignation,
+  vue de résumé, `deposer_cycle`, essais, verdicts du poste (`verdict_trou`,
+  `v_verdict_dernier`, `enregistrer_verdict`). L'essai (code DT, fournisseur, désignation,
   diamètre) est lu par `essai_lire_chemin` dans le nom du dossier déposé
   (« DT00012 - acme foret Ø8.5 ») : la page et le script envoient `source_path` dans
   le document ; le contenu des exports n'en dit rien. Exemple fictif : les vrais noms

@@ -1,0 +1,24 @@
+{
+  "name": "arion-poste",
+  "productName": "Arion · Poste de perçage",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Poste de perçage Arion : analyse des cycles et vérification humaine des trous signalés par le modèle.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron . --env ../.env",
+    "start:prod": "electron . --env ../.env.prod",
+    "test": "node --test test/*.test.mjs",
+    "e2e": "node test/poste.e2e.mjs",
+    "perceuse": "node simuler-perceuse.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "2.117.3",
+    "plotly.js-locales": "2.35.2",
+    "plotly.js-strict-dist-min": "2.35.2"
+  },
+  "devDependencies": {
+    "electron": "44.6.0",
+    "playwright": "1.64.0"
+  }
+}
