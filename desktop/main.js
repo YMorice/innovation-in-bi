@@ -9,6 +9,9 @@
 //
 // Le processus principal surveille le dossier où la perceuse écrit un fichier par cycle
 // et transmet chaque nouveau fichier à la page (preload.js → window.poste).
+//
+// Empaquetée par empaqueter.js (Arion.app, ouverte d'un double-clic), l'app trouve la page
+// dans Contents/Resources/page et la config, déjà vérifiée, dans Contents/Resources/config.json.
 
 "use strict";
 const { app, BrowserWindow, protocol, session, ipcMain, dialog, shell } = require("electron");
@@ -16,9 +19,8 @@ const path = require("node:path");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const crypto = require("node:crypto");
-const { resoudreConfig } = require("../app/build-config.js");
 
-const APP_DIR = path.resolve(__dirname, "..", "app");
+const APP_DIR = app.isPackaged ? path.join(process.resourcesPath, "page") : path.resolve(__dirname, "..", "app");
 const ORIGINE = "app://poste";
 const NM = path.join(__dirname, "node_modules");
 // Adresses CDN de index.html → copies locales. Si la page change de version, le démarrage
@@ -45,10 +47,23 @@ protocol.registerSchemesAsPrivileged([
   { scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
 ]);
 app.enableSandbox();
+// Electron met le nom de l'app (« Arion · Poste de perçage ») dans le User-Agent. Ses
+// caractères non ASCII font échouer protocol.handle sur chaque fichier demandé par la page
+// (« Cannot convert argument to a ByteString »). On les retire du seul User-Agent : le nom
+// reste, avec lui le dossier de données de l'app (verdicts en attente).
+app.userAgentFallback = app.userAgentFallback.replace(/[^\x20-\x7e]/g, "");
 
 // ------------------------------------------------------------------ configuration
 
 function chargerConfig() {
+  if (app.isPackaged) {
+    // écrite par empaqueter.js : seulement l'URL et la clé publique, contrôlées au build
+    const f = path.join(process.resourcesPath, "config.json");
+    const { url, key } = JSON.parse(fs.readFileSync(f, "utf8"));
+    if (!url || !key) throw new Error("config.json incomplet dans l'app : relancer empaqueter.js.");
+    return { url, key, notes: [] };
+  }
+  const { resoudreConfig } = require("../app/build-config.js");
   const i = process.argv.indexOf("--env");
   const fichier = i > 0 ? process.argv[i + 1] : process.env.ARION_ENV;
   if (fichier) {

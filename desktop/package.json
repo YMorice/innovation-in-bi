@@ -10,7 +10,8 @@
     "start:prod": "electron . --env ../.env.prod",
     "test": "node --test test/*.test.mjs",
     "e2e": "node test/poste.e2e.mjs",
-    "perceuse": "node simuler-perceuse.js"
+    "perceuse": "node simuler-perceuse.js",
+    "empaqueter": "node empaqueter.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.117.3",
@@ -18,7 +19,8 @@
     "plotly.js-strict-dist-min": "2.35.2"
   },
   "devDependencies": {
-    "electron": "44.6.0",
+    "@electron/packager": "20.3.0",
+    "electron": "44.11.3",
     "playwright": "1.64.0"
   }
 }

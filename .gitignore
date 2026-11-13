@@ -26,6 +26,8 @@
 /site/dist/
 /site/.astro/
 node_modules/
+# App de bureau empaquetée (desktop/empaqueter.js)
+/desktop/dist/
 
 # Données : l'export réel reste en local ; les synthétiques se régénèrent
 # avec scripts/generer_synthetiques.py (≈ 190 Mo).
