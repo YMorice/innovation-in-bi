@@ -37,9 +37,13 @@ body {
   font-size: 17px; line-height: 1; font-weight: 650; letter-spacing: -.02em;
   font-variation-settings: "wdth" 88; color: var(--text); text-decoration: none;
 }
-.ar-mark { width: 20px; height: 20px; flex: none; }
-.ar-mark .ring { fill: none; stroke: currentColor; stroke-width: 2; }
-.ar-mark .bore { fill: var(--signal); }
+.ar-mark, .ar-logo { display: block; flex: none; overflow: visible; }
+.ar-mark { height: 24px; width: auto; }
+.ar-mark .links, .ar-logo .links { fill: none; stroke: currentColor; stroke-opacity: var(--logo-link, .38); stroke-linecap: round; }
+.ar-mark .nodes, .ar-logo .nodes, .ar-logo .word { fill: currentColor; }
+.ar-mark .eye, .ar-logo .eye { fill: var(--signal); }
+[data-theme="dark"] { --logo-link: .45; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --logo-link: .45; } }
 
 /* Button */
 .ar-btn {

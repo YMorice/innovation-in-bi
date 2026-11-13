@@ -31,10 +31,11 @@
   function icon(name, cls) {
     return '<svg class="ar-ico' + (cls ? " " + cls : "") + '" viewBox="0 0 24 24" aria-hidden="true">' + (ICONS[name] || "") + "</svg>";
   }
-  /* La marque : un trou fraisé vu de dessus. Anneau en currentColor, alésage en signal. */
+  /* La marque : le héron en maillage, version simplifiée (31 nœuds, traits épais) pour 24 à 64 px.
+     Liens et nœuds en currentColor, œil en signal. size = hauteur en px, la largeur suit (612 × 882). */
   function mark(size) {
-    var s = size || 20;
-    return '<svg class="ar-mark" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" aria-hidden="true"><circle class="ring" cx="12" cy="12" r="10"/><circle class="bore" cx="12" cy="12" r="4.5"/></svg>';
+    var s = size || 24, w = Math.round(s * 612 / 882 * 10) / 10;
+    return '<svg class="ar-mark" viewBox="0 0 612 882" width="' + w + '" height="' + s + '" aria-hidden="true"><path class="links" stroke-width="7.00" d="M126 413L75 508 M441 334L405 387 M373 251L405 387 M587 75L514 78 M231 701L278 748 M301 522L177 596 M231 701L226 830 M386 849L226 830 M242 290L405 387 M456 262L451 191 M29 632L80 674 M245 594L275 657 M80 674L128 634 M47 571L128 634 M408 142L361 69 M443 51L361 69 M126 413L177 596 M29 632L128 634 M242 290L184 341 M441 334L456 262 M373 251L308 248 M177 596L47 571 M405 387L308 248 M363 459L301 522 M168 852L226 830 M278 748L275 657 M245 594L301 522 M75 508L47 571 M441 334L373 251 M443 51L514 78 M408 142L451 191 M242 290L308 248 M315 123L361 69 M29 632L47 571 M177 596L75 508 M126 413L184 341 M245 594L231 701 M443 51L587 75 M286 810L278 748 M456 262L373 251 M363 459L405 387 M231 701L275 657 M177 596L128 634"/><g class="nodes"><circle cx="587" cy="75" r="13"/><circle cx="168" cy="852" r="13"/><circle cx="386" cy="849" r="13"/><circle cx="245" cy="594" r="13"/><circle cx="286" cy="810" r="13"/><circle cx="363" cy="459" r="13"/><circle cx="126" cy="413" r="13"/><circle cx="301" cy="522" r="13"/><circle cx="29" cy="632" r="13"/><circle cx="315" cy="123" r="13"/><circle cx="177" cy="596" r="13"/><circle cx="441" cy="334" r="13"/><circle cx="408" cy="142" r="13"/><circle cx="231" cy="701" r="13"/><circle cx="278" cy="748" r="13"/><circle cx="80" cy="674" r="13"/><circle cx="75" cy="508" r="13"/><circle cx="361" cy="69" r="13"/><circle cx="456" cy="262" r="13"/><circle cx="47" cy="571" r="13"/><circle cx="242" cy="290" r="13"/><circle cx="184" cy="341" r="13"/><circle cx="373" cy="251" r="13"/><circle cx="514" cy="78" r="13"/><circle cx="405" cy="387" r="13"/><circle cx="226" cy="830" r="13"/><circle cx="451" cy="191" r="13"/><circle cx="308" cy="248" r="13"/><circle cx="275" cy="657" r="13"/><circle cx="128" cy="634" r="13"/></g><circle class="eye" cx="443" cy="51" r="22"/></svg>';
   }
 
   /* Lecture des jetons */
