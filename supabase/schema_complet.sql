@@ -215,8 +215,12 @@ create table public.program_step (
   lub_air            numeric,
   lub_flow           numeric,
   vacuum             numeric,
-  material           numeric,
+  material           numeric,          -- 0 dans les exports : voir matiere
   extra              jsonb not null default '{}',
+  -- matériau déduit de la vitesse programmée (migration matiere_couche) : titane sous
+  -- 1 000 tr/min, composite au-dessus ; vérifié sur les empilages titane / composite
+  matiere            text generated always as
+                       (case when rpm is null then null when rpm < 1000 then 'titane' else 'composite' end) stored,
   primary key (program_id, step_nb)
 );
 
@@ -906,7 +910,8 @@ select c.id                                   as db_id,
        e.libelle                              as essai_libelle,
        e.fournisseur,
        e.designation,
-       e.diametre_mm
+       e.diametre_mm,
+       pg.empilage                            -- « titane / composite / titane » (program_step.matiere)
   from public.cycle c
   join public.control_box b on b.id = c.box_id
   left join public.motor   m on m.id = c.motor_id
@@ -942,7 +947,12 @@ select c.id                                   as db_id,
       from public.cycle_step_result sr
       left join public.cycle_step_stats ss on ss.cycle_id = sr.cycle_id and ss.step_nb = sr.step_nb
      where sr.cycle_id = c.id
-  ) r on true;
+  ) r on true
+  left join lateral (
+    select string_agg(ps.matiere, ' / ' order by ps.step_nb) as empilage
+      from public.program_step ps
+     where ps.program_id = c.program_id and ps.step_nb > 0 and ps.step_on is not false
+  ) pg on true;
 
 revoke all on public.v_cycle_resume from anon, authenticated;
 grant select on public.v_cycle_resume to authenticated;
@@ -1043,7 +1053,7 @@ create table public.verdict_trou (
   source_file        text,
   source_sha256      text,
   verdict            text not null check (verdict in ('conforme', 'non_conforme', 'escalade')),
-  motif              text not null check (motif in ('modele', 'hors_domaine', 'reference', 'interrompu', 'audit', 'manuel')),
+  motif              text not null check (motif in ('modele', 'hors_domaine', 'epaisseur', 'serie', 'usure', 'reference', 'interrompu', 'audit', 'manuel')),
   alerte             boolean not null default true,   -- false pour un trou d'audit ou manuel
   score              real,                            -- probabilité ou score d'écart du modèle
   seuil              real,

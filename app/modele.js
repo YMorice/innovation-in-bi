@@ -13,15 +13,21 @@
 //     des trous percés après lui ;
 //   * les écarts (en écarts types robustes) sont résumés en 13 valeurs, comparables d'une
 //     recette à 2 couches à une recette à 3 couches ;
-//   * v0 « écart » : sans étiquettes, on alerte au-delà d'un seuil fixé par un budget
-//     d'alertes. v1 « logistique » : régression logistique apprise sur les verdicts des
-//     opérateurs (ou la vérité terrain des données synthétiques), seuil choisi pour
-//     minimiser le coût attendu (chiffres des rapports du groupe) ;
+//   * au lancement, score statistique (plus grand dépassement), seuil fixé par un budget
+//     d'alertes. Le ML sert à durer : réentraînement tous les 50 trous, challengers (Isolation
+//     Forest, ML sans étiquettes ; régression logistique apprise sur les verdicts ou la vérité
+//     terrain des synthétiques) qui ne remplacent le champion que s'ils font mieux sur les
+//     trous récents, et témoin de dérive (voir « cycle de vie du modèle ») ;
 //   * le modèle ne déclare jamais un trou conforme : il dit seulement s'il faut le faire
-//     vérifier, et pourquoi.
+//     vérifier, et pourquoi ;
+//   * il ne juge que les trous que la perceuse a laissés passer (Cycle OK, aucun arrêt) :
+//     « Cycle OK » dit que le programme a été exécuté, pas que le trou est bon. Un cycle
+//     signalé par la perceuse, ou un trou sans référence, ne déclenche pas d'alerte ;
+//   * référence : celle de la recette avec cet outil dès 10 trous antérieurs, sinon celle de
+//     la recette tous outils confondus, en attendant.
 //
-// Ne sont jamais des entrées du modèle : les codes d'arrêt (un cycle interrompu est signalé
-// par une règle), le diamètre, la vitesse et l'avance (ils désigneraient l'essai).
+// Ne sont jamais des entrées du modèle : les codes d'arrêt (ils disent si le cycle est
+// signalé), le diamètre, la vitesse et l'avance (ils désigneraient l'essai).
 
 (function (racine, fabrique) {
   if (typeof module === "object" && module.exports) module.exports = fabrique();
@@ -34,12 +40,12 @@
   // Signaux par étape (une étape ≈ une couche de l'empilage). plancher : écart type minimal,
   // dans l'unité du signal (quantification des courants, bruit des durées).
   const SIGNAUX = [
-    { k: "couple_moy_a", nom: "couple moyen", unite: "A", dec: 2, plancher: 0.1 },
-    { k: "poussee_moy_a", nom: "poussée moyenne", unite: "A", dec: 3, plancher: 0.03 },
-    { k: "couple_max_a", nom: "couple max", unite: "A", dec: 2, plancher: 0.15 },
-    { k: "m2_max_a", nom: "poussée max", unite: "A", dec: 3, plancher: 0.05 },
-    { k: "distance_m2", nom: "épaisseur percée", unite: "mm", dec: 2, plancher: 0.1 },
-    { k: "duree_s", nom: "durée", unite: "s", dec: 1, plancher: 0.3 },
+    { k: "couple_moy_a", nom: "mean torque", unite: "A", dec: 2, plancher: 0.1 },
+    { k: "poussee_moy_a", nom: "mean thrust", unite: "A", dec: 3, plancher: 0.03 },
+    { k: "couple_max_a", nom: "max torque", unite: "A", dec: 2, plancher: 0.15 },
+    { k: "m2_max_a", nom: "max thrust", unite: "A", dec: 3, plancher: 0.05 },
+    { k: "distance_m2", nom: "drilled thickness", unite: "mm", dec: 2, plancher: 0.1 },
+    { k: "duree_s", nom: "duration", unite: "s", dec: 1, plancher: 0.3 },
   ];
   const NOMS_CARAC = SIGNAUX.flatMap((s) => ["+" + s.k, "-" + s.k]).concat(["rms"]);
 
@@ -51,38 +57,68 @@
   const PARAMS = {
     minN: 10,            // trous antérieurs requis pour juger (en deçà : premier article)
     zHorsDomaine: 6,     // écart extrême : vérification quel que soit le modèle
+    tolEpaisseur: 1,     // mm : épaisseur totale percée (somme des couches) trop loin de l'habitude…
+    kEpaisseur: 3,       // … et au-delà de 3 écarts types robustes des totaux antérieurs
     tauxAudit: 0.02,     // part des trous sans alerte tirés au hasard pour vérification
     partAlertes: 0.03,   // v0 : budget d'alertes (≈ 34 fausses alertes pour 1 000 trous, seuil de rentabilité des rapports)
     faMax: 34,           // v1 : plafond de fausses alertes pour 1 000 trous
+    graine: 1,           // Isolation Forest : tirages reproductibles
+    reentrainement: 50,  // cycle de vie : réentraîner tous les 50 trous
+    trousRecents: 300,   // duel champion / challenger sur les 300 trous les plus récents
+    minDefautsDuel: 5,   // défauts étiquetés requis parmi eux pour arbitrer
+    fenetreDerive: 100,  // dérive : part d'alertes sur les 100 derniers trous jugés…
+    facteurDerive: 2,    // … au-delà du double du budget
     l2: 10,              // pénalité forte : peu de trous à risque (AUC hors pli 0,89 contre 0,88 à 1, en synthétique)
+    trousUsure: 15,      // usure : vitesse mesurée sur les 15 premiers trous de chaque foret…
+    facteurUsure: 2,     // … alerte s'il s'use plus de 2 fois plus vite que les forets testés avant lui…
+    minForetsUsure: 3,   // … dès que 3 forets au moins ont été mesurés avant lui
   };
+  const RPM_TITANE = 1000;   // matériau d'une couche : titane sous 1 000 tr/min (migration matiere_couche)
 
+  // Le poste cherche les trous mal faits que la perceuse laisse passer. Un cycle qu'elle a
+  // signalé (arrêt, Cycle OK faux) est déjà connu de l'opérateur : il est noté, sans alerte.
+  // Un trou sans référence n'est pas jugé, sans alerte non plus : le contrôle de la gamme s'applique.
   const MOTIFS = {
-    modele: "Le modèle juge ce trou à risque",
-    hors_domaine: "Écart extrême à la référence",
-    reference: "Premier article : référence insuffisante",
-    interrompu: "Cycle interrompu ou refusé par la perceuse",
-    audit: "Contrôle par échantillonnage",
-    manuel: "Vérification demandée par l'opérateur",
+    modele: "The model rates this hole at risk",
+    hors_domaine: "Extreme deviation from the reference",
+    epaisseur: "Unusual drilled thickness",
+    serie: "Same deviation as the previous hole: series already flagged",
+    usure: "Fast-wearing drill bit",
+    reference: "No reference yet: hole not assessed",
+    interrompu: "Cycle flagged by the drill",
+    audit: "Random sampling inspection",
+    manuel: "Check requested by Quality",
   };
+  // Motifs qui ne sont pas des alertes du poste (aucune vérification demandée). Un trou d'une
+  // série est jugé, mais l'alerte est partie au premier trou de la série.
+  const MOTIFS_SANS_ALERTE = ["interrompu", "reference", "serie"];
+  const NON_JUGES = ["interrompu", "reference"];
 
-  // Codes d'arrêt (manuel EDU 2016, à confirmer pour le firmware V 3.2.0). Les fins
-  // d'étape programmées (couple ou poussée max, détection de sortie) sont normales ; tout
-  // autre bit (bouton, sécurité, casse, fin de course, code inconnu) rend le cycle anormal.
+  // Codes d'arrêt : note SETI-TEC « EVO - Stop Codes » Rev 4 (firmware V3.2.0). Les bits
+  // s'additionnent. Fins d'étape normales : transitions programmées (couple ou poussée max,
+  // chute de couple ou de poussée en sortie de couche, course, délai) et retraits prévus.
+  // Les autres bits arrêtent la machine (STOP, retrait d'urgence) : le cycle est signalé.
   const BITS = {
-    1: "couple max atteint", 2: "limite de couple (70 A)", 4: "poussée max atteinte",
-    8: "limite de poussée", 16: "sécurité poussée", 32: "sécurité couple",
-    256: "arrêt d'urgence (bouton rouge)", 512: "casse d'outil",
-    1024: "cycle interrompu (bouton bleu)", 2048: "détection de sortie",
-    4096: "détection de sortie", 8192: "fin de course atteinte",
+    1: "max torque reached", 2: "machine torque limit (70 A)", 4: "max thrust reached",
+    8: "thrust limit (end stop)", 16: "thrust safety", 32: "torque safety",
+    64: "step stroke reached", 128: "Stop button", 256: "cycle stop (overheating, Stop or emergency stop)",
+    512: "tool breakage", 1024: "abort (blue button)", 2048: "torque drop (layer exit)",
+    4096: "thrust drop (layer exit)", 8192: "max stroke reached",
+    16384: "no material (torque)", 32768: "no material (thrust)",
+    65536: "feed motor short circuit", 131072: "spindle motor short circuit",
+    262144: "controller max power", 524288: "step timeout",
+    1048576: "drive overheating (80 °C)", 2097152: "tool overheating (65 °C)",
+    4194304: "spindle motor overload", 8388608: "feed motor overload",
+    16777216: "locking sensor fault", 33554432: "air pressure out of range",
+    67108864: "insufficient vacuum",
   };
-  const BITS_NORMAUX = 1 | 4 | 2048 | 4096;
+  const BITS_NORMAUX = 1 | 4 | 8 | 64 | 2048 | 4096 | 8192 | 524288;
 
   // ------------------------------------------------------------------ outils
 
   const estNum = (v) => typeof v === "number" && Number.isFinite(v);
   const borne = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-  const nf = (v, d = 1) => (estNum(v) ? v.toLocaleString("fr-FR", { minimumFractionDigits: 0, maximumFractionDigits: d }) : "—");
+  const nf = (v, d = 1) => (estNum(v) ? v.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: d }) : "—");
 
   function mediane(trie) {
     const n = trie.length;
@@ -167,6 +203,23 @@
     return null;
   }
 
+  // Matériau d'une étape : colonne matiere de program_step (migration matiere_couche), sinon
+  // la même règle depuis la vitesse. La colonne Material de la perceuse vaut 0 partout.
+  function matiereEtape(s) {
+    if (s && (s.matiere === "titane" || s.matiere === "composite")) return s.matiere;
+    const r = lireNombre(s && s.rpm);
+    return r == null ? null : r < RPM_TITANE ? "titane" : "composite";
+  }
+  // Couches de titane d'un programme (étapes de program_step ou de la table Program) : numéros
+  // d'étape et réglage (vitesse/avance de chacune), ou null s'il n'y en a pas.
+  function titaneDuProgramme(etapes) {
+    const ti = (etapes || [])
+      .filter((s) => s && s.step_on !== false && s.on !== false && lireNombre(s.step_nb) > 0 && matiereEtape(s) === "titane")
+      .sort((a, b) => lireNombre(a.step_nb) - lireNombre(b.step_nb));
+    if (!ti.length) return null;
+    return { etapes: ti.map((s) => lireNombre(s.step_nb)), reglage: ti.map((s) => lireNombre(s.rpm) + "/" + lireNombre(s.feed_mm_tr)).join(" · ") };
+  }
+
   // ------------------------------------------------------------------ mesures d'un trou
 
   function etapesDe(row) {
@@ -187,9 +240,9 @@
     }
     return out;
   }
-  const libelleBit = (b) => BITS[b] || "code " + b + " (inconnu)";
-  // Cycle interrompu ou refusé : la machine l'a jugé non conforme, ou une étape s'est
-  // terminée sur un bit anormal. Il demande une vérification par règle, pas par le modèle.
+  const libelleBit = (b) => BITS[b] || "code " + b + " (unknown)";
+  // Cycle signalé par la perceuse : Cycle OK faux, ou une étape terminée sur un arrêt (bit
+  // anormal). L'opérateur le sait déjà : il est noté, sans alerte, et exclu des références.
   function interrompu(row) {
     const codes = [];
     for (const n of etapesDe(row)) {
@@ -221,7 +274,12 @@
       if (!passe.has(cle)) passe.set(cle, []);
       passe.get(cle).push(e[s.k]);
     }
+    const t = epaisseurTotale(mes);
+    if (t != null) { if (!passe.has(TOTAL)) passe.set(TOTAL, []); passe.get(TOTAL).push(t); }
   }
+  // Épaisseur totale percée : somme des couches, si toutes sont mesurées.
+  const TOTAL = "total|distance_m2";
+  const epaisseurTotale = (mes) => (mes.length && mes.every((e) => e.distance_m2 != null) ? mes.reduce((s, e) => s + e.distance_m2, 0) : null);
   function caracteristiques(mes, ref) {
     const detail = [];
     for (const e of mes) for (const s of SIGNAUX) {
@@ -237,7 +295,9 @@
     }
     x.push(detail.length ? Math.sqrt(detail.reduce((a, d) => a + d.z * d.z, 0) / detail.length) : 0);
     const maxAbs = detail.reduce((m, d) => Math.max(m, Math.abs(d.z)), 0);
-    return { x, detail, maxAbs, extreme: detail.reduce((m, d) => Math.max(m, risque(d)), 0) };
+    const tx = epaisseurTotale(mes), tr = ref[TOTAL];
+    const total = tx != null && tr && estNum(tr.med) ? { x: tx, med: tr.med, mad: tr.mad } : null;
+    return { x, detail, maxAbs, total, extreme: detail.reduce((m, d) => Math.max(m, risque(d)), 0) };
   }
   // Écart qui compte pour la règle hors_domaine : un dépassement (plus de charge, couche plus
   // épaisse, cycle plus long), ou une géométrie trop courte (couche plus mince). Moins de
@@ -248,49 +308,151 @@
   // Prépare tous les trous d'un historique : recette, outil, interruption, référence
   // causale (trous antérieurs du même couple recette × outil, menés à leur terme) et écarts.
   // ctx : { signature(row) → texte|null, outil(row) → texte|null }.
+  // ctx.titane(row) → couches de titane de la recette (titaneDuProgramme), facultatif : sans
+  // lui, pas de suivi d'usure des forets.
   function preparer(rows, ctx) {
     const items = rows.map((row) => {
-      const sig = ctx.signature(row) || "étapes : " + (row.nb_etapes ?? "?");
-      const outil = ctx.outil(row) || "outil inconnu";
+      const sig = ctx.signature(row) || "steps: " + (row.nb_etapes ?? "?");
+      const outil = ctx.outil(row) || "unknown tool";
       return {
         row, key: row.key, sig, outil, groupeRef: sig + " · " + outil,
         groupeCV: row.essai || sig + " · " + (row.head_uid || outil),
         t: String(row.started_at || ""), interrompu: interrompu(row), mes: mesures(row),
       };
     });
-    const groupes = new Map();
-    items.forEach((it, i) => { if (!groupes.has(it.groupeRef)) groupes.set(it.groupeRef, []); groupes.get(it.groupeRef).push(i); });
-    for (const idx of groupes.values()) {
-      idx.sort((a, b) => (items[a].t < items[b].t ? -1 : items[a].t > items[b].t ? 1 : a - b));
-      const passe = new Map();
-      let nRef = 0;
-      for (const i of idx) {
-        const it = items[i];
-        it.nRef = nRef;
-        Object.assign(it, caracteristiques(it.mes, referenceDe(passe)));
-        if (!it.interrompu.oui) { ajouterAuPasse(passe, it.mes); nRef++; }
-      }
+    comparerAuPasse(items, (it) => it.groupeRef, (it, r) => Object.assign(it, r));
+    // référence de secours : la recette, tous outils confondus (moins précise : chaque outil
+    // a son niveau d'effort), utilisée tant que l'outil n'a pas assez de trous antérieurs
+    comparerAuPasse(items, (it) => it.sig, (it, r) => { it.secours = r; });
+    // usure : l'alerte d'un foret qui s'use vite part sur un seul trou, celui où elle est connue
+    if (ctx.titane) {
+      const parCle = new Map(items.map((it) => [it.key, it]));
+      for (const f of usureForets(rows, ctx)) if (f.alerte && f.cleAlerte && parCle.has(f.cleAlerte)) parCle.get(f.cleAlerte).usure = f;
     }
     return items;
   }
+  // Dans chaque groupe, les trous dans l'ordre du temps, comparés aux trous antérieurs du
+  // groupe menés à leur terme : ecrire(it, { nRef, x, detail, maxAbs, extreme }).
+  function comparerAuPasse(items, cle, ecrire) {
+    const groupes = new Map();
+    items.forEach((it, i) => { const k = cle(it); if (!groupes.has(k)) groupes.set(k, []); groupes.get(k).push(i); });
+    for (const idx of groupes.values()) {
+      idx.sort((a, b) => (items[a].t < items[b].t ? -1 : items[a].t > items[b].t ? 1 : a - b));
+      const passe = new Map();
+      let nRef = 0, precedent = null;
+      for (const i of idx) {
+        const it = items[i];
+        // precedent : le dernier trou mené à son terme du groupe, pour reconnaître une série
+        ecrire(it, { nRef, precedent, ...caracteristiques(it.mes, referenceDe(passe)) });
+        if (!it.interrompu.oui) { ajouterAuPasse(passe, it.mes); nRef++; precedent = it; }
+      }
+    }
+  }
   // Un trou nouveau (fichier de la perceuse, ou cycle rejoué) face à l'historique : seuls
-  // les trous du même couple recette × outil, antérieurs et menés à leur terme, comptent.
-  function evaluerTrou(row, historique, ctx) {
+  // les trous de la même recette, antérieurs et menés à leur terme, comptent ; ceux du même
+  // outil font la référence, tous ceux de la recette la référence de secours.
+  // Le trou précédent (dernier mené à son terme, même outil, et même recette tous outils pour
+  // la référence de secours) est évalué lui aussi, un seul niveau, pour reconnaître une série.
+  function evaluerTrou(row, historique, ctx, { avecPrecedent = true } = {}) {
     const [it] = preparer([row], ctx);
-    const t = it.t, passe = new Map();
-    let nRef = 0;
+    const t = it.t, passe = new Map(), passeRecette = new Map();
+    let nRef = 0, nRecette = 0, prOutil = null, prRecette = null;
+    const plusRecent = (a, h) => (!a || String(h.started_at || "") > String(a.started_at || "") ? h : a);
     for (const h of historique) {
       if (h.key === row.key) continue;
-      if ((ctx.signature(h) || "étapes : " + (h.nb_etapes ?? "?")) !== it.sig) continue;
-      if ((ctx.outil(h) || "outil inconnu") !== it.outil) continue;
+      if ((ctx.signature(h) || "steps: " + (h.nb_etapes ?? "?")) !== it.sig) continue;
       if (t && String(h.started_at || "") >= t) continue;
       if (interrompu(h).oui) continue;
-      ajouterAuPasse(passe, mesures(h));
+      const mes = mesures(h);
+      ajouterAuPasse(passeRecette, mes);
+      nRecette++;
+      prRecette = plusRecent(prRecette, h);
+      if ((ctx.outil(h) || "unknown tool") !== it.outil) continue;
+      ajouterAuPasse(passe, mes);
       nRef++;
+      prOutil = plusRecent(prOutil, h);
     }
-    it.nRef = nRef;
-    Object.assign(it, caracteristiques(it.mes, referenceDe(passe)));
+    const pr = (h) => (avecPrecedent && h ? evaluerTrou(h, historique, ctx, { avecPrecedent: false }) : null);
+    Object.assign(it, { nRef, precedent: pr(prOutil), ...caracteristiques(it.mes, referenceDe(passe)) });
+    it.secours = { nRef: nRecette, precedent: pr(prRecette), ...caracteristiques(it.mes, referenceDe(passeRecette)) };
     return it;
+  }
+
+  // ------------------------------------------------------------------ usure des forets
+  // Un foret s'use : sa poussée dans le titane monte trou après trou. Sur les 10 vrais essais
+  // (2026-12-07), elle monte dès le premier trou puis plafonne ; aucun ne montre de phase où
+  // l'usure s'emballe, et rien dans la poussée seule ne dit quand le foret est fini. Ce qui se
+  // mesure vite, c'est la vitesse d'usure : sur les 15 premiers trous, de +25 % à +250 % de
+  // poussée tous les 10 trous selon le foret. Un foret qui s'use plus de 2 fois plus vite que
+  // les forets testés avant lui est signalé une fois, à la maintenance : à usure limite égale,
+  // il durera d'autant moins. Les changements de recette ne cassent pas la courbe tant que le
+  // réglage du titane (vitesse, avance) ne change pas : une courbe = un foret × ce réglage.
+
+  // Poussée d'usure d'un trou : poussée moyenne de la première couche de titane, si cette
+  // étape s'est terminée normalement (un arrêt coupe la mesure). Ampères du moteur d'avance.
+  function pousseeTitane(row, ti) {
+    if (!ti) return null;
+    const n = ti.etapes[0], v = lireNombre(row["e" + n + "_poussee_moy_a"]);
+    if (v == null || v <= 0.05 || bitsAnormaux(row["e" + n + "_stop_code"]).length) return null;
+    return v;
+  }
+  // Droite de Theil-Sen : médiane des pentes entre toutes les paires de points. Un trou
+  // aberrant ne la déplace pas, contrairement aux moindres carrés.
+  function theilSen(xs, ys) {
+    const pentes = [];
+    for (let i = 0; i < xs.length; i++) for (let j = i + 1; j < xs.length; j++) if (xs[j] !== xs[i]) pentes.push((ys[j] - ys[i]) / (xs[j] - xs[i]));
+    const b = mediane(pentes.sort((p, q) => p - q));
+    return { a: mediane(ys.map((y, i) => y - b * xs[i]).sort((p, q) => p - q)), b };
+  }
+  // Courbe d'usure de chaque foret (outil × réglage du titane) et sa vitesse, mesurée sur ses
+  // trousUsure premiers trous. La comparaison est causale : un foret n'est comparé qu'aux
+  // forets (autres outils) dont la mesure était faite avant la sienne.
+  // ctx : { outil(row), titane(row) → titaneDuProgramme(…) | null }.
+  function usureForets(rows, ctx, opts = {}) {
+    const p = { ...PARAMS, ...opts }, N = p.trousUsure;
+    const ordre = rows.map((row, i) => ({ row, i })).sort((a, b) => {
+      const ta = String(a.row.started_at || ""), tb = String(b.row.started_at || "");
+      return ta < tb ? -1 : ta > tb ? 1 : a.i - b.i;
+    });
+    const series = new Map();
+    for (const { row } of ordre) {
+      const ti = ctx.titane(row), v = pousseeTitane(row, ti);
+      if (v == null) continue;
+      const outil = ctx.outil(row) || "unknown tool", cle = outil + " · titanium " + ti.reglage;
+      if (!series.has(cle)) series.set(cle, { cle, outil, reglage: ti.reglage, points: [] });
+      const s = series.get(cle);
+      s.points.push({ key: row.key, t: String(row.started_at || ""), v, rang: s.points.length + 1, interrompu: interrompu(row).oui });
+    }
+    const forets = [...series.values()];
+    for (const f of forets) {
+      f.n = f.points.length;
+      if (f.n < N) continue;
+      const premiers = f.points.slice(0, N), { a, b } = theilSen(premiers.map((q) => q.rang), premiers.map((q) => q.v));
+      Object.assign(f, { a, b, neuf: a + b, t: premiers[N - 1].t, nMesure: N });
+      f.vitesse = f.neuf > 0.05 ? (10 * b) / f.neuf : null;   // part de poussée gagnée tous les 10 trous
+    }
+    for (const f of forets) {
+      if (f.vitesse == null) continue;
+      const avant = forets.filter((o) => o.outil !== f.outil && o.vitesse != null && o.t < f.t).map((o) => o.vitesse);
+      f.nAvant = avant.length;
+      if (avant.length < p.minForetsUsure) continue;
+      f.reference = medMad(avant).med;
+      f.rapport = f.reference > 0 ? f.vitesse / f.reference : null;
+      f.alerte = f.rapport != null && f.rapport > p.facteurUsure;
+      // l'alerte part au premier trou mené à son terme une fois la vitesse connue
+      const q = f.alerte ? f.points.slice(N - 1).filter((x) => !x.interrompu)[0] : null;
+      f.cleAlerte = q ? q.key : null;
+    }
+    return forets;
+  }
+  const pct = (x) => (x >= 0 ? "+" : "−") + nf(Math.abs(x) * 100, 0) + "%";
+  function raisonsUsure(f) {
+    return [
+      "Drill bit “" + f.outil + "”: over its first " + f.nMesure + " holes, its thrust in titanium rises by " + pct(f.vitesse) +
+        " every 10 holes (" + nf(f.neuf, 2) + " A at the start)",
+      "That is " + nf(f.rapport, 1) + " times the median rate of the " + f.nAvant + " drill bits tested before it (" + pct(f.reference) +
+        "): for the same wear limit, it will last about " + nf(f.rapport, 1) + " times less",
+    ];
   }
 
   // ------------------------------------------------------------------ modèles
@@ -304,6 +466,53 @@
     let m = 0;
     for (let j = 0; j < 12; j += 2) if (x[j] > m) m = x[j];
     return m;
+  }
+
+  // Isolation Forest (Liu, Ting et Zhou, 2008) : ML non supervisé, sans étiquettes. Chaque
+  // arbre coupe au hasard les trous menés à leur terme ; un trou anormal s'isole en peu de
+  // coupes. Score dans [0, 1] : vers 0,5 un trou ordinaire, vers 1 un trou isolé.
+  // Entrées : les dépassements seulement (plus de charge, couche plus épaisse ou plus mince,
+  // étape plus longue) : un foret neuf, qui force moins, n'est pas un défaut. Sur les données
+  // synthétiques, avec les 13 écarts complets la forêt alertait sur les forets neufs.
+  const CARAC_FORET = [0, 2, 4, 6, 8, 9, 10];   // +couple moy, +poussée moy, +couple max, +poussée max, ±épaisseur, +durée
+  function hasard(graine) {
+    let a = graine >>> 0;
+    return () => { a = (a + 0x6d2b79f5) >>> 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  }
+  // longueur moyenne d'un chemin qui échoue dans un arbre binaire de recherche de n points
+  const cheminMoyen = (n) => (n <= 1 ? 0 : 2 * (Math.log(n - 1) + 0.5772156649) - (2 * (n - 1)) / n);
+  // arbre : une feuille est un nombre (trous restants), un nœud [variable, coupure, gauche, droite]
+  function arbreIso(X, prof, max, r) {
+    if (prof >= max || X.length <= 1) return X.length;
+    const j = Math.floor(r() * X[0].length);
+    let lo = Infinity, hi = -Infinity;
+    for (const x of X) { if (x[j] < lo) lo = x[j]; if (x[j] > hi) hi = x[j]; }
+    if (!(hi > lo)) return X.length;
+    const s = lo + r() * (hi - lo);
+    return [j, s, arbreIso(X.filter((x) => x[j] < s), prof + 1, max, r), arbreIso(X.filter((x) => x[j] >= s), prof + 1, max, r)];
+  }
+  function foretIso(X, { arbres = 100, psi = 256, graine = 1 } = {}) {
+    const n = Math.min(psi, X.length);
+    if (n < 2) return null;
+    const r = hasard(graine), max = Math.ceil(Math.log2(n)), out = [];
+    for (let k = 0; k < arbres; k++) {
+      const idx = X.map((_, i) => i);   // tirage sans remise de n trous
+      for (let i = 0; i < n; i++) { const j = i + Math.floor(r() * (idx.length - i)); [idx[i], idx[j]] = [idx[j], idx[i]]; }
+      out.push(arbreIso(idx.slice(0, n).map((i) => X[i]), 0, max, r));
+    }
+    return { arbres: out, n };
+  }
+  function scoreForet(modele, x) {
+    const f = modele.foret;
+    if (!f) return 0;
+    const v = CARAC_FORET.map((k) => x[k]);
+    let somme = 0;
+    for (const t of f.arbres) {
+      let noeud = t, prof = 0;
+      while (Array.isArray(noeud)) { noeud = v[noeud[0]] < noeud[1] ? noeud[2] : noeud[3]; prof++; }
+      somme += prof + cheminMoyen(noeud);
+    }
+    return 2 ** (-somme / f.arbres.length / cheminMoyen(f.n));
   }
   const sigmoide = (z) => (z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z)));
 
@@ -361,7 +570,7 @@
     return sigmoide(z);
   }
   function scorer(modele, x) {
-    return modele.type === "logistique" ? predire(modele, x) : scoreEcart(x);
+    return modele.type === "logistique" ? predire(modele, x) : modele.type === "foret" ? scoreForet(modele, x) : scoreEcart(x);
   }
 
   // Étiquette d'un trou pour l'apprentissage : le dernier verdict d'un opérateur, sinon la
@@ -475,7 +684,22 @@
     const { sha, ...corps } = m;
     return { ...corps, sha: empreinte(corps) };
   }
-  // v0 : score d'écart, seuil fixé par un budget d'alertes sur les trous jugeables de l'historique.
+  // v0 : Isolation Forest apprise sur les trous jugeables de l'historique (menés à leur terme,
+  // avec une référence), seuil fixé par un budget d'alertes. Graine fixe : même historique,
+  // même forêt, même empreinte.
+  function modeleForet(items, opts = {}) {
+    const p = { ...PARAMS, ...opts };
+    const jugeables = items.filter((it) => !it.interrompu.oui && it.nRef >= p.minN);
+    const foret = foretIso(jugeables.map((it) => CARAC_FORET.map((k) => it.x[k])), { graine: p.graine });
+    const scores = jugeables.map((it) => scoreForet({ foret }, it.x));
+    return finaliser({
+      version: "v0-foret", type: "foret", cree_le: new Date().toISOString(), foret,
+      seuil: foret ? seuilParBudget(scores, p.partAlertes) : Infinity, partAlertes: p.partAlertes,
+      minN: p.minN, zHorsDomaine: p.zHorsDomaine, tolEpaisseur: p.tolEpaisseur, tauxAudit: p.tauxAudit,
+      nHistorique: items.length, nJugeables: jugeables.length, nEntrainement: jugeables.length,
+    });
+  }
+  // Score d'écart statistique (ancien v0, gardé pour comparaison) : seuil fixé de même.
   function modeleEcart(items, opts = {}) {
     const p = { ...PARAMS, ...opts };
     const jugeables = items.filter((it) => !it.interrompu.oui && it.nRef >= p.minN);
@@ -483,7 +707,7 @@
     return finaliser({
       version: "v0-ecart", type: "ecart", cree_le: new Date().toISOString(),
       seuil: seuilParBudget(scores, p.partAlertes), partAlertes: p.partAlertes,
-      minN: p.minN, zHorsDomaine: p.zHorsDomaine, tauxAudit: p.tauxAudit,
+      minN: p.minN, zHorsDomaine: p.zHorsDomaine, tolEpaisseur: p.tolEpaisseur, tauxAudit: p.tauxAudit,
       nHistorique: items.length, nJugeables: jugeables.length,
     });
   }
@@ -494,14 +718,14 @@
     const idx = items.map((it, i) => i).filter((i) => y[i] != null && !items[i].interrompu.oui && items[i].nRef >= p.minN);
     const its = idx.map((i) => items[i]), ys = idx.map((i) => y[i]);
     const npos = ys.reduce((a, v) => a + v, 0);
-    if (npos < 2 || ys.length - npos < 2) return { erreur: "Il faut au moins 2 trous étiquetés à risque et 2 sans risque parmi les trous menés à leur terme (" + npos + " à risque sur " + ys.length + ")." };
+    if (npos < 2 || ys.length - npos < 2) return { erreur: "At least 2 holes labeled at risk and 2 without risk are needed among completed holes (" + npos + " at risk out of " + ys.length + ")." };
     const cv = validationCroisee(its, ys, { l2: p.l2 });
     const choix = seuilOptimal(cv.oof, ys, { couts: p.couts || COUTS, faMax: p.faMax });
     const m = entrainer(its.map((it) => it.x), ys, { l2: p.l2 });
     const modele = finaliser({
       version: "v1-logistique", ...m, cree_le: new Date().toISOString(),
       seuil: choix ? choix.seuil : 0.5, faMax: p.faMax,
-      minN: p.minN, zHorsDomaine: p.zHorsDomaine, tauxAudit: p.tauxAudit,
+      minN: p.minN, zHorsDomaine: p.zHorsDomaine, tolEpaisseur: p.tolEpaisseur, tauxAudit: p.tauxAudit,
       nEntrainement: ys.length, nPositifs: npos,
       plis: cv.plis.map((f) => ({ groupe: f.groupe, n: f.n, npos: f.npos, degenere: f.degenere, modele: f.modele })),
     });
@@ -512,6 +736,72 @@
     if (modele.type !== "logistique" || !modele.plis) return modele;
     const pli = modele.plis.find((f) => f.groupe === groupe);
     return pli && pli.modele ? { ...modele, ...pli.modele, pli: groupe } : modele;
+  }
+
+  // ------------------------------------------------------------------ cycle de vie du modèle
+  // Au lancement, le poste juge avec le score statistique (le champion) : peu de données, et
+  // rien ne prouve encore qu'un modèle appris ferait mieux. Tous les 50 trous, le champion est
+  // réentraîné sur tout l'historique, trous alertés compris : les retirer fait baisser le
+  // seuil (fixé par un budget) à chaque fois, et les alertes s'emballent (synthétique, rejeu
+  // dans le temps : 39 fausses alertes contre 4). Des challengers (Isolation Forest, puis la
+  // régression logistique quand il y a des étiquettes) s'entraînent en parallèle et ne
+  // prennent la place du champion que s'ils font mieux sur les trous récents. Les étiquettes
+  // (verdicts, ou vérité terrain des synthétiques) arbitrent ; elles ne décident d'aucun trou.
+  const CONSTRUIRE = {
+    ecart: (items, y, o) => modeleEcart(items, o),
+    foret: (items, y, o) => modeleForet(items, o),
+    logistique: (items, y, o) => { const r = modeleLogistique(items, y, o); return r.erreur ? null : r.modele; },
+  };
+  const NOMS_TYPE = { ecart: "statistical score", foret: "Isolation Forest", logistique: "logistic regression" };
+
+  // Ce qu'un modèle aurait fait sur des trous étiquetés : défauts vus, fausses alertes (sans
+  // tirage d'audit ; les trous signalés ou sans référence ne comptent pas).
+  function bilanSur(modele, items, y) {
+    const b = { vus: 0, defauts: 0, fausses: 0, sains: 0 };
+    items.forEach((it, i) => {
+      if (y[i] == null || it.interrompu.oui) return;
+      const d = decider(modele, it, { aleatoire: () => 1 });
+      if (d.motif === "reference") return;
+      if (y[i] === 1) { b.defauts++; if (d.alerte) b.vus++; } else { b.sains++; if (d.alerte) b.fausses++; }
+    });
+    return b;
+  }
+  // Le challenger gagne s'il voit au moins autant de défauts avec au plus autant de fausses
+  // alertes, et fait strictement mieux sur l'un des deux.
+  const gagne = (c, k) => c.vus >= k.vus && c.fausses <= k.fausses && (c.vus > k.vus || c.fausses < k.fausses);
+
+  // Réentraînement : duel causal (chaque modèle appris sur les trous d'avant les N récents,
+  // jugé sur ces N), puis le type retenu est réentraîné sur tout l'historique.
+  function cycleDeVie(items, y, { champion = "ecart", recents = PARAMS.trousRecents, minDefauts = PARAMS.minDefautsDuel, ...opts } = {}) {
+    const ordre = items.map((it, i) => i).sort((a, b) => (items[a].t < items[b].t ? -1 : items[a].t > items[b].t ? 1 : a - b));
+    const coupe = Math.max(0, ordre.length - recents);
+    const iP = ordre.slice(0, coupe).map((i) => items[i]), yP = ordre.slice(0, coupe).map((i) => y[i]);
+    const iR = ordre.slice(coupe).map((i) => items[i]), yR = ordre.slice(coupe).map((i) => y[i]);
+    if (!CONSTRUIRE[champion]) champion = "ecart";
+    const duel = [champion, ...Object.keys(CONSTRUIRE).filter((t) => t !== champion)].map((type) => {
+      const m = iP.length ? CONSTRUIRE[type](iP, yP, opts) : null;
+      return { type, nom: NOMS_TYPE[type], ...(m ? { disponible: true, ...bilanSur(m, iR, yR) } : { disponible: false }) };
+    });
+    const k = duel[0];
+    let retenu = champion, raison;
+    if (!k.disponible || k.defauts < minDefauts) {
+      raison = "not enough labeled defects among the " + iR.length + " recent holes to decide (" + (k.defauts || 0) + ", " + minDefauts + " needed)";
+    } else {
+      const meilleur = duel.slice(1).filter((c) => c.disponible && gagne(c, k)).sort((a, b) => b.vus - a.vus || a.fausses - b.fausses)[0];
+      if (meilleur) { retenu = meilleur.type; raison = meilleur.nom + " does better on the " + iR.length + " recent holes"; }
+      else raison = NOMS_TYPE[champion] + " remains the best on the " + iR.length + " recent holes";
+    }
+    const modele = CONSTRUIRE[retenu](items, y, opts) || modeleEcart(items, opts);
+    return { modele, change: modele.type !== champion, raison, duel, nRecents: iR.length, nPasse: iP.length };
+  }
+
+  // Dérive : la part d'alertes sur les derniers trous jugés en direct, face au budget. Au-delà
+  // du double, le procédé a changé ou le modèle s'emballe : message aux méthodes, pas à
+  // l'opérateur. decisions : dans l'ordre du temps.
+  function derive(decisions, { budget = PARAMS.partAlertes, fenetre = PARAMS.fenetreDerive, facteur = PARAMS.facteurDerive } = {}) {
+    const jug = decisions.filter((d) => d && !NON_JUGES.includes(d.motif)).slice(-fenetre);
+    const n = jug.length, alertes = jug.filter((d) => d.alerte).length, taux = n ? alertes / n : 0;
+    return { n, alertes, taux, budget, seuil: facteur * budget, fenetre, alerte: n >= fenetre / 2 && taux > facteur * budget };
   }
 
   // ------------------------------------------------------------------ décision et explication
@@ -525,41 +815,133 @@
       .slice(0, k)
       .map((d) => {
         const s = nom[d.k];
-        return "Couche " + d.etape + " · " + s.nom + " " + (d.z > 0 ? "+" : "−") + nf(Math.abs(d.z), 1) +
-          " écarts types (" + nf(d.x, s.dec) + " " + s.unite + " contre " + nf(d.med, s.dec) + " " + s.unite + " d'habitude)";
+        return "Layer " + d.etape + " · " + s.nom + " " + (d.z > 0 ? "+" : "−") + nf(Math.abs(d.z), 1) +
+          " standard deviations (" + nf(d.x, s.dec) + " " + s.unite + " vs. " + nf(d.med, s.dec) + " " + s.unite + " usually)";
       });
   }
   function raisonsArret(it) {
-    const r = it.interrompu.codes.map((c) => "Couche " + c.etape + " · " + c.bits.map(libelleBit).join(", ") + " (code " + c.code + ")");
-    if (!r.length && it.interrompu.nok) r.push("La perceuse a jugé le cycle non conforme (Cycle OK = faux)");
+    const r = it.interrompu.codes.map((c) => "Layer " + c.etape + " · " + c.bits.map(libelleBit).join(", ") + " (code " + c.code + ")");
+    if (!r.length && it.interrompu.nok) r.push("The drill flagged the cycle (Cycle OK = false)");
     return r;
   }
+  // Épaisseur totale percée (somme des couches) trop loin de l'habitude : plus de tol mm et
+  // plus de k écarts types robustes des totaux antérieurs. On ne juge pas chaque couche : sur
+  // les vraies données, la limite entre deux couches bouge d'un trou à l'autre sans que le
+  // trou change (alertes d'épaisseur sur les 730 vrais cycles : 62 par couche, 25 ainsi).
+  function ecartsEpaisseur(j, tol = PARAMS.tolEpaisseur, k = PARAMS.kEpaisseur) {
+    const t = j && j.total;
+    if (!t) return [];
+    const lim = Math.max(tol, k * 1.4826 * t.mad), ecart = Math.abs(t.x - t.med);
+    if (ecart <= lim) return [];
+    return ["Total drilled thickness " + nf(t.x, 2) + " mm vs. " + nf(t.med, 2) + " mm usually (deviation " +
+      nf(ecart, 2) + " mm, tolerance " + nf(lim, 1) + " mm)"]
+      .concat((j.detail || []).filter((d) => d.k === "distance_m2" && Math.abs(d.x - d.med) > tol).map((d) =>
+        "Layer " + d.etape + " · drilled thickness " + nf(d.x, 2) + " mm vs. " + nf(d.med, 2) + " mm usually"));
+  }
+  // Référence d'un trou : son outil dès minN trous antérieurs, sinon la recette tous outils.
+  function jugeable(m, it) {
+    return it.nRef >= m.minN ? it : it.secours && it.secours.nRef >= m.minN ? { ...it, ...it.secours, refRecette: true } : null;
+  }
+  // Motif d'alerte d'un trou jugeable (sans série ni audit), ou null.
+  function motifAlerte(m, j, p) {
+    if (j.extreme > m.zHorsDomaine) return "hors_domaine";
+    if (ecartsEpaisseur(j, m.tolEpaisseur ?? PARAMS.tolEpaisseur, m.kEpaisseur ?? PARAMS.kEpaisseur).length) return "epaisseur";
+    // le score fin n'est pas fait pour la référence de secours (chaque outil a son niveau
+    // d'effort) : là, seuls l'écart extrême et l'épaisseur alertent
+    if (p > m.seuil && !j.refRecette) return "modele";
+    return null;
+  }
   // Faut-il demander une vérification humaine ? Le modèle ne déclare jamais un trou conforme.
+  // Seuls les trous que la perceuse a laissés passer peuvent déclencher une alerte.
   function decider(modele, it, { aleatoire = Math.random } = {}) {
     const m = modele.type === "logistique" && it.groupeCV ? modelePourGroupe(modele, it.groupeCV) : modele;
     const base = { seuil: m.seuil, modele: m.version, modele_sha: modele.sha, pli: m.pli || null };
-    if (it.interrompu.oui) return { ...base, demande: true, alerte: true, motif: "interrompu", p: null, raisons: raisonsArret(it) };
-    if (it.nRef < m.minN) {
-      return { ...base, demande: true, alerte: true, motif: "reference", p: null,
-        raisons: ["Seulement " + it.nRef + " trou" + (it.nRef > 1 ? "s" : "") + " antérieur" + (it.nRef > 1 ? "s" : "") +
-          " pour cette recette avec cet outil (" + m.minN + " requis) : premier article, vérification systématique"] };
+    if (it.interrompu.oui) return { ...base, demande: false, alerte: false, motif: "interrompu", p: null, raisons: raisonsArret(it) };
+    const j = jugeable(m, it);
+    // un foret qui s'use vite : alerte à la maintenance, une seule fois pour ce foret, quel que
+    // soit le trou (preparer la pose sur le premier trou mené à son terme où elle est connue)
+    if (it.usure) {
+      return { ...base, demande: true, alerte: true, motif: "usure", p: j ? scorer(m, j.x) : null,
+        raisons: raisonsUsure(it.usure).concat(j ? expliquer(j.detail, 2) : []) };
     }
-    const p = scorer(m, it.x), raisons = expliquer(it.detail, 3);
-    if (it.extreme > m.zHorsDomaine) return { ...base, demande: true, alerte: true, motif: "hors_domaine", p, raisons };
-    if (p > m.seuil) return { ...base, demande: true, alerte: true, motif: "modele", p, raisons };
+    if (!j) {
+      const n = Math.max(it.nRef, (it.secours && it.secours.nRef) || 0);
+      return { ...base, demande: false, alerte: false, motif: "reference", p: null,
+        raisons: ["Only " + n + " earlier hole" + (n > 1 ? "s" : "") + " for this recipe (" + m.minN +
+          " required): no reference yet, the inspection planned in the routing applies"] };
+    }
+    const p = scorer(m, j.x), raisons = expliquer(j.detail, 3);
+    if (j.refRecette) raisons.push("Compared with the recipe across all tools: fewer than " + m.minN + " earlier holes with this tool");
+    const motif = motifAlerte(m, j, p);
+    if (motif) {
+      const ep = motif === "epaisseur" ? ecartsEpaisseur(j, m.tolEpaisseur ?? PARAMS.tolEpaisseur, m.kEpaisseur ?? PARAMS.kEpaisseur) : [];
+      const pourquoi = ep.length ? ep.concat(raisons.filter((r) => !/drilled thickness/.test(r))) : raisons;
+      // Série : le trou précédent de la même référence s'écartait déjà. Sur les vraies données,
+      // les alertes viennent par séries de trous consécutifs (changement de montage ou de
+      // matière pendant l'essai) : une seule alerte, au premier trou de la série.
+      const pr = j.precedent, jp = pr && !pr.interrompu.oui ? jugeable(m, pr) : null;
+      if (jp && motifAlerte(m, jp, scorer(m, jp.x))) {
+        return { ...base, demande: false, alerte: false, motif: "serie", p,
+          raisons: ["The previous hole of this recipe already deviated: the alert went out on the first hole of the series"].concat(pourquoi) };
+      }
+      return { ...base, demande: true, alerte: true, motif, p, raisons: pourquoi };
+    }
     if (aleatoire() < m.tauxAudit) {
       return { ...base, demande: true, alerte: false, motif: "audit", p,
-        raisons: ["Aucune alerte · trou tiré au hasard pour le contrôle par échantillonnage (" + nf(m.tauxAudit * 100, 1) + " % des trous)"] };
+        raisons: ["No alert · hole drawn at random for sampling inspection (" + nf(m.tauxAudit * 100, 1) + "% of holes)"] };
     }
     return { ...base, demande: false, alerte: false, motif: null, p, raisons };
   }
 
+  // Ce que le modèle a vu sur un trou, pour l'afficher avec ses courbes : chaque couche et le
+  // signal qui s'en écarte le plus, l'épaisseur totale percée, et le foret (rang du trou,
+  // vitesse d'usure face aux forets mesurés avant lui). ecart : vrai là où le modèle voit de
+  // quoi alerter. forets : sortie de usureForets, facultative. null pour un trou non jugé
+  // (cycle signalé par la perceuse, pas encore de référence).
+  function diagnostic(modele, it, forets = []) {
+    const m = modele.type === "logistique" && it.groupeCV ? modelePourGroupe(modele, it.groupeCV) : modele;
+    const j = it.interrompu.oui ? null : jugeable(m, it);
+    if (!j) return null;
+    const nom = Object.fromEntries(SIGNAUX.map((s) => [s.k, s]));
+    // le score v0 est en écarts types : un signal alerte au-delà du seuil, sauf sur la
+    // référence de secours (là, seuls l'écart extrême et l'épaisseur comptent)
+    const seuilZ = m.type === "ecart" && !j.refRecette ? m.seuil : Infinity;
+    const alerte = (d) => d.z > seuilZ || risque(d) > m.zHorsDomaine;
+    const parCouche = new Map();
+    for (const d of j.detail || []) {
+      if (!parCouche.has(d.etape)) parCouche.set(d.etape, []);
+      parCouche.get(d.etape).push(d);
+    }
+    // par couche : le signal qui alerte, sinon le plus grand dépassement
+    const pire = (ds) => ds.slice().sort((a, b) => alerte(b) - alerte(a) || risque(b) - risque(a) || b.z - a.z)[0];
+    const couches = [...parCouche.keys()].sort((a, b) => a - b).map((n) => {
+      const d = pire(parCouche.get(n)), s = nom[d.k];
+      return { etape: n, k: d.k, signal: s.nom, unite: s.unite, dec: s.dec, x: d.x, med: d.med, z: d.z, ecart: alerte(d) };
+    });
+    const tol = m.tolEpaisseur ?? PARAMS.tolEpaisseur, k = m.kEpaisseur ?? PARAMS.kEpaisseur, t = j.total;
+    const epaisseur = t ? { x: t.x, med: t.med, lim: Math.max(tol, k * 1.4826 * t.mad), ecart: ecartsEpaisseur(j, tol, k).length > 0 } : null;
+    // le foret : sa vitesse d'usure se connaît à son trousUsure-ième trou, sa comparaison dès
+    // minForetsUsure forets mesurés avant lui ; avant, rien n'est dit
+    let foret = null;
+    const N = PARAMS.trousUsure;
+    for (const f of forets || []) {
+      const q = f.points.find((x) => x.key === it.key);
+      if (!q) continue;
+      const connu = q.rang >= N && f.vitesse != null;
+      foret = { outil: f.outil, rang: q.rang, nMesure: N, vitesse: connu ? f.vitesse : null,
+        nAvant: connu ? f.nAvant ?? 0 : 0, rapport: connu && f.rapport != null ? f.rapport : null, ecart: connu && !!f.alerte };
+      break;
+    }
+    return { refRecette: !!j.refRecette, nRef: j.nRef, couches, epaisseur, foret };
+  }
+
   return {
-    SIGNAUX, NOMS_CARAC, COUTS, PARAMS, MOTIFS, BITS,
+    SIGNAUX, NOMS_CARAC, COUTS, PARAMS, MOTIFS, MOTIFS_SANS_ALERTE, BITS,
     mediane, medMad, quantile, empreinte, lireNombre, wilson, auc, courbeROC,
-    etapesDuProgramme, signature, essaiDuChemin, etapesDe, bitsAnormaux, libelleBit, interrompu, mesures,
+    etapesDuProgramme, signature, essaiDuChemin, matiereEtape, titaneDuProgramme, usureForets,
+    etapesDe, bitsAnormaux, libelleBit, interrompu, mesures,
     caracteristiques, preparer, evaluerTrou, scoreEcart, entrainer, predire, scorer, etiquette,
-    validationCroisee, metriques, seuilOptimal, seuilParBudget, modeleEcart, modeleLogistique,
-    modelePourGroupe, expliquer, decider,
+    validationCroisee, metriques, seuilOptimal, seuilParBudget, modeleForet, scoreForet, modeleEcart, modeleLogistique,
+    modelePourGroupe, NOMS_TYPE, bilanSur, cycleDeVie, derive, expliquer, ecartsEpaisseur, decider, diagnostic,
   };
 });

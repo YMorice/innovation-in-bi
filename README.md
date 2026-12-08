@@ -1,14 +1,13 @@
 # Innovation in BI : cycles de perçage
 
-Stockage des exports de cycles de perçage dans Supabase, dépôt et tableaux de bord
-dans une seule page web, et une app de bureau (Electron) : le poste de perçage, où un
-modèle demande à l'opérateur de vérifier les trous à risque.
+Stockage des exports de cycles de perçage dans Supabase, et **Arion** : trois pages plein écran
+(web et app de bureau Electron) qui montrent les trous que la perceuse laisse passer mais qui s'écartent
+de leur recette, disent où ils s'écartent, et les font vérifier par un humain.
 
 ```
 site/           → le site publié par Netlify à chaque push (Astro) : landing à la racine, app sous /app/
-app/            → l'app (une seule page : index.html), recopiée dans le site au build ;
-                  modele.js et poste.js : poste de perçage, chargés par l'app de bureau seulement
-desktop/        → l'app de bureau Electron (poste de perçage + toute l'analyse de app/)
+app/            → l'app (un seul fichier : index.html) et son modèle (modele.js), recopiés dans le site au build
+desktop/        → l'app de bureau Electron (les mêmes pages, servies en local) : Arion.app
 supabase/       → base : schema_complet.sql (base neuve) et migrations/ (historique)
 scripts/        → outils en ligne de commande (import en masse, données synthétiques)
 donnees/        → fichier_ano.xls (export réel anonymisé) et synthetiques/ (600 cycles)
@@ -54,37 +53,114 @@ de l'e-mail, arrive sur la page, choisit son mot de passe. Mot de passe oublié 
 Retirer quelqu'un : `delete from public.utilisateur_autorise where email = '…';`
 (accès coupé immédiatement), puis supprimer l'utilisateur dans Authentication > Users.
 
-## La page (`app/index.html`, en ligne sous `/app/`)
+## Les pages (`app/index.html`, en ligne sous `/app/` et dans Arion.app)
 
-- **Dépôt** (fermé depuis le 7 octobre 2026 : toutes les données sont en base ; pour le
-  rouvrir, passer `DEPOT_OUVERT` à `true` dans `app/index.html` puis pousser) : fichiers
-  `.xls` ou dossiers entiers. Chaque fichier est découpé dans le
-  navigateur, sa copie compressée va dans le bucket privé `exports`, puis la fonction
-  `deposer_cycle` l'intègre en base et le note au journal. Un fichier déjà importé est
-  reconnu. Déposer le **dossier de l'essai** (« DT00012 - acme foret Ø8.5 ») plutôt que
-  ses fichiers : la base lit dans son nom l'essai, le fournisseur, la désignation et le
-  diamètre (table `essai`). Un fichier déjà en base, redéposé avec son dossier, est rattaché
-  à son essai sans être réimporté. Une valeur mal lue se corrige dans la table `essai`.
-  Un `.csv` avec une colonne `source_file` (ex. `verite_terrain.csv`) est joint aux cycles
-  des tableaux de bord, sur le poste seulement.
-- **Exploration** (onglet d'ouverture) : comprendre les données avant de les analyser.
-  Chiffres clés, constats calculés automatiquement (« À retenir »), organisation de la base
-  et des fichiers, activité dans le temps, recettes testées, matière traversée, résultats et
-  codes d'arrêt, mesures et corrélations, usure du foret, dérives, essais, signature de
-  perçage (mesures lues à la demande) et questions à poser à Desoutter. Tout suit les filtres.
-  Une **recette** est le contenu exact du programme (vitesse et avance de chaque étape) :
-  plusieurs recettes peuvent porter le même Pset et la même version. Codes R1, R2… dans
-  l'ordre de première utilisation ; le champ « Recette » sert aussi de filtre partout.
-- **Tableau de bord / Cycle / Données** : lus en base (`v_cycle_resume`, mesures à la
-  demande), filtres, graphiques configurables, export CSV.
+L'app est en anglais (depuis le 8 décembre 2026) ; les libellés cités ici sont ceux de l'écran.
+Trois pages, chacune tient dans l'écran sans défilement. L'app s'ouvre sur « Live » ;
+on passe de l'une à l'autre par les onglets de la barre du haut ou les flèches ← → du clavier.
 
-## L'app de bureau (`desktop/`) : poste de perçage
+- **Live** (en direct) : « Drill a suspect hole » ou « Drill a random hole » rejoue les
+  mesures d'un trou de la base (× 10). Couple et poussée se tracent face à la **référence** :
+  la médiane de jusqu'à 8 trous antérieurs de la même recette avec le même outil. À la sortie
+  de l'outil, le modèle dit s'il faut vérifier le trou, et **ce qu'il a vu** : une ligne par
+  couche avec son plus grand écart à la référence (« Layer 3 · titanium : max torque +4.1 σ »),
+  l'épaisseur percée, et le foret (rang du trou, vitesse d'usure face aux forets d'avant). Ce
+  qui l'a fait alerter est en rouge, et la couche en cause est surlignée sur sa courbe. S'il alerte, la qualité répond par un des trois boutons :
+  **Conforming hole**, **Non-conforming hole, to rework**, **Send to Maintenance (drill bit or
+  drill)**. Le verdict part en base (table `verdict_trou`, fonction `enregistrer_verdict`)
+  et sert d'étiquette pour réentraîner le modèle ; si la base n'a pas la table ou refuse le
+  verdict, il est gardé sur ce poste (stockage local du navigateur ou de l'app).
+- **History** (l'historique) : tous les trous, du plus récent au plus ancien, filtrés en « To check »
+  (alertes sans verdict), « Checked » et « All », avec la décision du modèle et le verdict
+  de la qualité. Trois boutons par ligne (✓ conforme, ✗ non conforme, ↗ maintenance) donnent
+  un verdict sans quitter la liste, sur n'importe quel trou ; un clic ailleurs sur la ligne
+  rejoue le trou. À droite, **Continuous improvement** : la fiabilité des alertes (« Alert reliability ») (part des
+  alertes vérifiées qui étaient de vrais problèmes, avec son intervalle à 95 %), puis la
+  boucle en quatre temps (le modèle alerte, la qualité vérifie, le verdict devient une
+  étiquette, le modèle apprend). « The model learns » fait tourner le cycle de vie de
+  `modele.js` sur les verdicts : dès 5 défauts confirmés parmi les 300 derniers trous, un
+  modèle appris est mis en concurrence avec le score statistique. Le poste garde le score
+  statistique : adopter un autre modèle reste une décision des méthodes.
+- **Analysis** (l'analyse) : chaque trou laissé passer, placé selon son plus grand écart à la
+  référence, avec le seuil d'alerte ; ce qui trahit les trous suspects (couple, poussée,
+  épaisseur, durée) ; la liste des trous à faire vérifier. Un clic sur un point ou une ligne
+  rejoue le trou dans « Live ».
 
-Une app Electron, présentée comme branchée aux perceuses. Elle reprend toute la page
-(`app/index.html`) et ajoute deux onglets, **Poste de perçage** (ouvert au démarrage) et
-**Modèle**. Les rapports du groupe (`reports/`) montrent qu'un trou raté coûte surtout
-quand on le découvre tard : le poste demande une vérification humaine au moment du perçage,
-et Desoutter veut un humain dans la boucle.
+L'usure des forets n'a pas de page : ce qui coûte, c'est le mauvais trou non repéré, pas le
+foret. Elle est un des contrôles de l'analyse de chaque trou (« Drill bit · 21st hole : wears × 2.4
+faster »).
+
+### Déroulé de la démo (5 minutes)
+
+1. **Live** (la page d'ouverture) : « Drill a suspect hole ». Les courbes se tracent face à la référence ; à la
+   sortie de l'outil, le modèle montre ce qu'il a vu et où le trou s'écarte (la couche en
+   rouge, surlignée sur la courbe). Répondre en qualité : « Non-conforming hole, to rework ».
+2. **History** : « View history ». Le trou arrive en tête des vérifiés ; à droite, la
+   fiabilité des alertes et la boucle se mettent à jour. Vérifier une deuxième alerte depuis la
+   liste « To check » (un clic) : les compteurs bougent encore. Message : chaque verdict
+   mesure le modèle et l'entraîne, l'humain garde la décision.
+3. **Analysis** : tous les trous laissés passer, le seuil, ce qui trahit les suspects.
+
+Sur les vraies données (Arion.app), tant que la table des verdicts n'est pas en base, les
+verdicts sont gardés sur le poste : la démo marche de la même façon.
+
+Une **recette** est le contenu exact du programme (vitesse et avance de chaque étape) :
+plusieurs recettes peuvent porter le même Pset et la même version. Codes R1, R2… dans l'ordre
+de première utilisation.
+
+L'ancienne app (onglets Exploration, Tableau de bord, Cycle, Données, Dépôt et Modèle, dossier
+de la perceuse, export CSV, thème sombre) a été retirée le 7 décembre 2026 pour tenir en quelques
+pages : elle reste dans l'historique git (commit `e2f3c6f`).
+
+## Le modèle (`app/modele.js`)
+
+Il cherche les trous mal faits que la perceuse laisse passer : « Cycle OK » dit seulement que
+le programme a été exécuté (note SETI-TEC « Stop Codes » Rev 4), pas que le trou est bon. Le
+modèle ne déclare jamais un trou conforme : seul un humain le fait.
+
+Chaque trou est comparé aux trous **antérieurs** de sa recette avec le même outil (dès 10
+trous ; avant, la recette tous outils confondus). Score : le plus grand dépassement de la
+référence, en écarts types ; seuil fixé pour alerter sur 3 % des trous jugés.
+
+| Le trou est suspect quand | |
+|---|---|
+| Le modèle le juge à risque | score au-dessus du seuil (référence du même outil seulement) |
+| Écart extrême | plus de 6 écarts types de dépassement, ou couche trop mince |
+| Épaisseur percée inhabituelle | épaisseur totale du trou à plus de 1 mm et de 3 écarts types de l'habitude |
+| Série | le trou précédent de la même recette s'écartait déjà : l'alerte part au premier trou de la série |
+
+Ne sont pas jugés : les cycles signalés par la perceuse (arrêt ou « Cycle OK » faux,
+l'opérateur le sait déjà) et les trous sans référence (moins de 10 trous antérieurs). Sur les
+730 vrais cycles (2026-12-07) : 501 trous jugés, 27 alertes (5 %), 17 trous notés en série.
+Les 600 trous synthétiques ne servent qu'à vérifier que le code tourne.
+
+**L'usure des forets.** Un foret s'use : sa poussée dans le titane monte trou après trou
+(couches de titane : `program_step.matiere`, sinon vitesse sous 1 000 tr/min). Sur les 10 vrais
+essais, elle monte dès le premier trou puis plafonne : aucun foret ne montre de phase où
+l'usure s'emballe, et la poussée seule ne dit pas quand un foret est fini (elle double entre le
+5e et le 31e trou, et les forets percent encore 20 à 100 trous ensuite). Ce qui se mesure vite,
+sans attendre la fin de l'essai, c'est la **vitesse d'usure** : la droite de Theil-Sen (robuste
+aux trous aberrants) sur les 15 premiers trous du foret, en poussée gagnée tous les 10 trous.
+Elle va de +25 % à +250 % selon le foret. Les changements de recette ne cassent pas la courbe
+tant que le réglage du titane ne change pas : une courbe = un foret × ce réglage.
+
+| Alerte foret | |
+|---|---|
+| Foret qui s'use vite | vitesse d'usure plus de 2 fois la médiane des forets mesurés avant lui (3 au moins) : une seule alerte, à la maintenance, sur le premier trou mené à son terme une fois la vitesse connue |
+
+Sur les vrais essais : 3 forets signalés sur 10 (× 6,7, × 2,2 et × 5,2 la vitesse des
+précédents) ; les 3 premiers forets mesurés n'ont pas assez de forets avant eux pour être
+comparés. Limites : la poussée est un courant (A) du moteur d'avance, pas une force ; un essai
+qui commence par des trous de réglage fausse sa vitesse (un des 10 essais : −6 %).
+
+`modele.js` contient aussi le ML pour la suite (Isolation Forest, régression logistique
+apprise sur les verdicts, réentraînement champion / challenger tous les 50 trous, dérive),
+testé mais sans écran : la page n'utilise que le score statistique.
+
+## L'app de bureau (`desktop/`) : Arion.app
+
+La même page, servie en local par Electron (`app://poste`) avec ses bibliothèques (Plotly,
+supabase-js) : seule la base passe par le réseau.
 
 **Lancer** (Node 22) :
 
@@ -96,73 +172,29 @@ npm run start:prod     # projet de desktop/../.env.prod : les vraies données
 
 `.env.prod` (à la racine, jamais versionné) contient `SUPABASE_URL` et `SUPABASE_KEY` (clé
 publishable ou anon) de la prod. L'app refuse une clé secrète, comme le build Netlify, et
-ne transmet à la page que l'URL et la clé publique. Elle sert la page en local
-(`app://poste`), avec ses bibliothèques (Plotly, supabase-js) : seule la base passe par le
-réseau.
+ne transmet à la page que l'URL et la clé publique.
 
-**En prod, une fois** : appliquer `supabase/migrations/20261008000000_verdict_trou.sql` dans
-l'éditeur SQL. Sans elle, le poste fonctionne, mais les verdicts restent sur l'ordinateur
-et repartent quand la table existe.
-
-**Poste de perçage.** Un trou arrive de deux façons :
-- **Brancher un dossier…** : le dossier où la perceuse écrit un fichier par cycle (partage
-  réseau, ou dossier local pour la démo). Chaque nouveau fichier est lu, tracé et jugé.
-  Le nom du dossier d'essai (« DT00012 - acme foret Ø8.5 ») donne l'outil, comme au dépôt.
-- **Rejouer un perçage** : un cycle de la base, tracé en accéléré (au hasard, un trou que
-  le modèle signale, un trou sans alerte, ou le suivant dans l'ordre).
-
-Les courbes se tracent face à la **référence** : la médiane des trous antérieurs de la même
-recette avec le même outil. À la sortie de l'outil, le modèle dit s'il faut vérifier le trou,
-et pourquoi (« Couche 3 · couple max +4,1 écarts types »). Si oui, l'opérateur répond par un
-des trois boutons, ou par les touches 1, 2 et 3 :
-- **Trou conforme** ;
-- **Trou non conforme, à reprendre** ;
-- **Escalader au contrôle qualité**.
-
-Le verdict part en base (table `verdict_trou`, fonction `enregistrer_verdict`) et sert
-d'étiquette pour réentraîner le modèle. Le modèle ne déclare jamais un trou conforme : sans
-alerte, la carte dit « contrôle habituel par échantillonnage ».
-
-Une vérification est demandée pour l'une de ces raisons :
-
-| Motif | Quand |
-|---|---|
-| Premier article | moins de 10 trous antérieurs pour cette recette avec cet outil |
-| Cycle interrompu ou refusé | bouton d'arrêt, sécurité, casse, ou « Cycle OK » faux : c'est une règle, pas le modèle |
-| Écart extrême | plus de 6 écarts types de dépassement, ou couche trop mince |
-| Le modèle juge le trou à risque | score au-dessus du seuil |
-| Contrôle par échantillonnage | 2 % des trous sans alerte, tirés au hasard, pour mesurer ce que le modèle laisse passer |
-
-**Modèle** (`app/modele.js`, fonctions pures testées sous Node) :
-- **v0, score d'écart** : il fonctionne sans étiquettes. Il retient le plus grand dépassement
-  de la référence, en écarts types, et alerte au-delà d'un budget d'alertes (3 % par défaut).
-- **v1, régression logistique** : elle apprend des verdicts, ou de la vérité terrain jointe
-  pour les données synthétiques (`verite_terrain.csv`, à glisser dans l'app).
-- **Évaluation** : chaque essai est laissé de côté à son tour, puis on mesure le rappel, la
-  précision et les fausses alertes pour 1 000 trous, avec leurs intervalles de confiance.
-- **Seuil** : c'est celui qui coûte le moins, avec les coûts des rapports (contrôle 4 €,
-  reprise au poste 167 €, trou découvert en aval 835 €), sous un plafond de fausses alertes.
-- **Cibles affichées** : F1 ≥ 0,90 et au plus 5 fausses alertes pour 1 000 trous.
-- **Résultat sur le synthétique** : F1 ≈ 0,65 pour les deux modèles, AUC hors pli ≈ 0,90.
-
-« Utiliser au poste » fixe le modèle du poste. Il est gardé sur l'ordinateur, avec son
-empreinte, qui est notée sur chaque verdict.
-
-**Simuler une perceuse** pour la démo, dans un second terminal, après avoir branché le
-même dossier au poste :
+**L'app à double-cliquer** (`Arion.app`, vraies données) : après avoir créé `.env.prod`,
 
 ```bash
-npm run perceuse -- ~/Desktop/perceuse --essai "DT00012 - acme foret Ø8.5" --intervalle 8 --nombre 10
+cd desktop && npm run empaqueter -- --installer
 ```
 
-Par défaut, elle rejoue les exports de `donnees/synthetiques/`. Avec
-`--source donnees/fichier_ano.xls`, elle rejoue l'export réel anonymisé.
+fabrique `desktop/dist/Arion-darwin-arm64/Arion.app` et la copie dans `/Applications`
+(Launchpad, Spotlight, Dock). Ouvrir celle d'Applications. L'URL et la clé publique sont
+figées dans l'app : la refaire après un changement de projet ou de code. `--env ../.env` en
+fait une sur la base de test. Signature ad hoc : sur un autre Mac, ouvrir la première fois
+par clic droit > Ouvrir.
+
+**En prod, une fois** : appliquer `supabase/migrations/20261008000000_verdict_trou.sql` dans
+l'éditeur SQL. Sans elle, la page fonctionne, mais les verdicts ne sont pas gardés.
 
 **Tests** :
-- `npm test` : le modèle et la lecture d'un export par le worker de la page ;
-- `npm run e2e` : l'app complète sur le projet du `.env` (compte de test : connexion, rejeu,
-  verdict en base, perceuse branchée, onglet Modèle, aucune violation de CSP). Le test laisse
-  1 ou 2 verdicts du compte de test dans `verdict_trou`.
+- `npm test` : le modèle, sur des trous fabriqués, les exports synthétiques et l'export réel
+  (lus par `test/lire-export.js`) ;
+- `npm run e2e` : la page dans l'app sur le projet du `.env` (compte de test : connexion,
+  chiffres, analyse, trou suspect percé, verdict en base, rejeu depuis la liste, aucune
+  violation de CSP). Le test laisse 1 verdict du compte de test dans `verdict_trou`.
 
 ## Scripts
 
@@ -173,7 +205,7 @@ python scripts/generer_synthetiques.py --cycles 600                     # -> don
 ```
 
 `charger_cycles.py` lit `SUPABASE_URL` et `SUPABASE_SECRET_KEY` dans `.env` et passe par
-HTTPS. Son découpage doit rester identique à celui de la page (`IMPORT` dans le worker).
+HTTPS. C'est le seul chemin d'import : la page n'a plus de dépôt.
 
 ## Données synthétiques
 

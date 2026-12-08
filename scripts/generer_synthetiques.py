@@ -14,7 +14,7 @@ Le monde simulé, calibré sur un export réel :
     en cours de période (avance de l'étape 3 modifiée), le boîtier 2 change de firmware ;
   * usure d'outil : le couple et la poussée montent avec le nombre de trous depuis
     le dernier changement d'outil (Head Local Counter 1), l'outil est changé en fin de vie ;
-  * anomalies : casse d'outil (cycle interrompu, stop code 4), bourrage de copeaux
+  * anomalies : casse d'outil (cycle interrompu, stop code 512), bourrage de copeaux
     (couple qui dérive et oscille), épaisseur de couche hors tolérance.
 
 verite_terrain.csv donne, pour chaque fichier, ce qu'aucun export réel ne contient :
@@ -35,6 +35,7 @@ RATE = 100  # Hz
 TORQUE_LSB = 0.048828  # résolution du courant de broche observée (100/2048 A)
 THRUST_LSB = 0.011719  # résolution du courant d'avance observée
 POS_LSB = 0.00385      # résolution de position observée (mm)
+CASSE_OUTIL = 512      # stop code « Tool Break » (note SETI-TEC « EVO - Stop Codes » Rev 4)
 
 # couple (A) et poussée (A) de référence d'un outil neuf, à l'avance de référence (mm/tr)
 MATERIALS = {
@@ -208,7 +209,7 @@ def simulate(rng, program: Program, wear: float, head_bias: float, anomaly: str)
             th[spike:] = 0.03
             stop_at = min(n, spike + int(1.5 * RATE))
             n, d, tq, th = stop_at, d[:stop_at], tq[:stop_at], th[:stop_at]
-            stop_code, broke = 4, True
+            stop_code, broke = CASSE_OUTIL, True
 
         tq = quantize(tq + rng.normal(0, 0.06, n), TORQUE_LSB)
         th = quantize(th + rng.normal(0, 0.012, n), THRUST_LSB)
@@ -251,7 +252,7 @@ def simulate(rng, program: Program, wear: float, head_bias: float, anomaly: str)
             break
 
     cols = {k: np.concatenate(v) for k, v in cols.items()}
-    truth["broken"] = any(r["stop"] == 4 for r in results)
+    truth["broken"] = any(r["stop"] == CASSE_OUTIL for r in results)
     return cols, results, truth
 
 
@@ -267,7 +268,7 @@ def row(values, width):
 
 def write_export(path: Path, ctx: dict, program: Program, cols: dict, results: list):
     b, h = ctx["box"], ctx["head"]
-    ok = not any(r["stop"] == 4 for r in results)
+    ok = not any(r["stop"] == CASSE_OUTIL for r in results)
     cycle_time = sum(r["duration"] for r in results) + ctx["retract_s"]
     lines = [
         row(["*** General Infos ***"], 13),

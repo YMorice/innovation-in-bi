@@ -5,11 +5,11 @@
 //   npm run empaqueter -- --env ../.env      → sur le projet synthétique, pour essayer
 //   npm run empaqueter -- --installer        → copie aussi l'app dans /Applications
 //
-// Dans l'app : le code de la coque (main.js, preload.js) et les trois bibliothèques servies à
-// la page, la page elle-même (Resources/page : index.html, modele.js, poste.js, arion/) et la
-// config (Resources/config.json : URL et clé publique seulement, refus d'une clé secrète comme
-// au build Netlify). L'app s'appelle « Arion » : ses données locales (session, modèle,
-// verdicts en attente) sont à part de celles de `npm start`, qui vise la base de test.
+// Dans l'app : le code de la coque (main.js) et les trois bibliothèques servies à la page, la
+// page elle-même (Resources/page : index.html, modele.js, arion/) et la config
+// (Resources/config.json : URL et clé publique seulement, refus d'une clé secrète comme au
+// build Netlify). L'app s'appelle « Arion » : sa session est à part de celle de `npm start`,
+// qui vise la base de test.
 // Signature ad hoc : l'app s'ouvre sur ce Mac ; sur un autre, macOS demandera confirmation.
 //
 // Lancé par Electron avec --icone, le même fichier dessine l'icône (héron Arion) en PNG.
@@ -79,7 +79,7 @@ async function principal() {
   const etape = fs.mkdtempSync(path.join(os.tmpdir(), "arion-"));
   const code = path.join(etape, "code"), page = path.join(etape, "page");
   fs.mkdirSync(code); fs.mkdirSync(page);
-  for (const f of ["main.js", "preload.js"]) fs.copyFileSync(path.join(ICI, f), path.join(code, f));
+  for (const f of ["main.js"]) fs.copyFileSync(path.join(ICI, f), path.join(code, f));
   fs.writeFileSync(path.join(code, "package.json"), JSON.stringify(
     { name: pkg.name, productName: "Arion", version: pkg.version, description: pkg.description, main: "main.js", private: true }, null, 2));
   // bibliothèques servies à la page : les chemins path.join(NM, …) de main.js
@@ -91,7 +91,7 @@ async function principal() {
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(path.join(ICI, "node_modules", ...parts), dst);
   }
-  for (const f of ["index.html", "modele.js", "poste.js"]) fs.copyFileSync(path.join(PAGE, f), path.join(page, f));
+  for (const f of ["index.html", "modele.js"]) fs.copyFileSync(path.join(PAGE, f), path.join(page, f));
   fs.cpSync(path.join(PAGE, "arion"), path.join(page, "arion"), { recursive: true });
   const configJson = path.join(etape, "config.json");
   fs.writeFileSync(configJson, JSON.stringify({ url: config.url, key: config.key }));

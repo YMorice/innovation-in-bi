@@ -1,18 +1,22 @@
 // Test de bout en bout de l'app Electron : npm run e2e (depuis desktop/).
 //
 // Vise le projet Supabase du .env racine (le projet synthétique) avec le compte de test
-// TEST_EMAIL / TEST_PASSWORD, jamais affichés. Parcours :
-//   1. connexion, lecture des cycles ;
-//   2. rejeu d'un trou signalé, verdict « non conforme » au clavier, enregistré en base ;
-//   3. perceuse branchée sur un dossier temporaire, un export y est écrit, le poste le juge ;
-//   4. onglet Modèle : entraînement de la régression logistique sur la vérité terrain jointe ;
-//   5. aucune erreur de page ni violation de la politique de sécurité (CSP).
-// Il laisse en base un ou deux verdicts du compte de test (à retirer au besoin par SQL :
+// TEST_EMAIL / TEST_PASSWORD, jamais affichés. Parcours des pages :
+//   1. connexion, lecture des cycles, l'app s'ouvre sur « En direct » (pas de page de présentation) ;
+//   2. page « L'analyse » : nuage des trous laissés passer, causes, liste des suspects ;
+//   3. page « En direct » : un trou suspect percé, ce que le modèle a vu (couche en cause),
+//      verdict « non conforme » ;
+//   4. page « L'historique » : le trou vérifié en tête, un verdict donné depuis la liste,
+//      la boucle d'amélioration continue ;
+//   5. un trou de la liste rejoué d'un clic (retour à « En direct ») ;
+//   6. chaque page tient dans la fenêtre sans défilement, à 1440 × 920 et à 1024 × 700 ;
+//   7. aucune erreur de page ni violation de la politique de sécurité (CSP).
+// Il laisse en base deux verdicts du compte de test (à retirer au besoin par SQL :
 // delete from verdict_trou where operateur_email = '<compte de test>').
 // Captures d'écran : dossier temporaire du système, sous arion-e2e/.
 
 import { createRequire } from "node:module";
-import { readFileSync, existsSync, mkdirSync, copyFileSync, renameSync, readdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,11 +30,11 @@ process.loadEnvFile(path.join(RACINE, ".env"));
 assert.ok(process.env.TEST_EMAIL && process.env.TEST_PASSWORD, "TEST_EMAIL et TEST_PASSWORD manquent dans le .env");
 
 const SORTIE = path.join(tmpdir(), "arion-e2e");
-const PERCEUSE = path.join(SORTIE, "perceuse-" + Date.now());
-mkdirSync(PERCEUSE, { recursive: true });
-const capture = (win, nom, plein = false) => win.screenshot({ path: path.join(SORTIE, nom + ".png"), fullPage: plein });
-const carte = (win) => win.textContent("#po-carte").then((t) => t.replace(/\s+/g, " ").trim());
+mkdirSync(SORTIE, { recursive: true });
+const capture = (win, nom) => win.screenshot({ path: path.join(SORTIE, nom + ".png") });
+const texte = (win, sel) => win.textContent(sel).then((t) => t.replace(/\s+/g, " ").trim());
 const etape = (titre) => console.log("• " + titre);
+const PAGES = ["direct", "historique", "analyse"];
 
 const appli = await _electron.launch({ args: ["main.js", "--env", "../.env"], cwd: DESK, timeout: 60000 });
 const erreurs = [];
@@ -41,63 +45,126 @@ try {
   });
   win.on("pageerror", (e) => erreurs.push("pageerror : " + e.message.slice(0, 300)));
   await win.waitForLoadState("domcontentloaded");
+  const taille = (l, h) => appli.evaluate(({ BrowserWindow }, [l, h]) => BrowserWindow.getAllWindows()[0].setContentSize(l, h), [l, h]);
+  const aller = async (nom) => { await win.click(".ar-tab[data-aller=" + nom + "]"); await win.waitForTimeout(400); };
+  // une page tient dans la fenêtre : ni elle ni le document ne défilent, et ses tableaux
+  // ne défilent qu'en hauteur (pas de colonne coupée à droite)
+  const tient = async (nom) => {
+    const d = await win.evaluate((n) => {
+      const p = $("#page-" + n), doc = document.scrollingElement;
+      const tableaux = Math.max(0, ...[...p.querySelectorAll(".ar-tablewrap")].map((w) => w.scrollWidth - w.clientWidth));
+      return { page: p.scrollHeight - p.clientHeight, largeur: p.scrollWidth - p.clientWidth, doc: doc.scrollHeight - doc.clientHeight, tableaux };
+    }, nom);
+    assert.ok(d.page <= 1 && d.largeur <= 1 && d.doc <= 1 && d.tableaux <= 1, "la page « " + nom + " » déborde : " + JSON.stringify(d));
+  };
+  await taille(1440, 920);
 
-  etape("connexion");
-  const securite = await win.evaluate(() => ({ secure: isSecureContext, require: typeof window.require, poste: typeof window.poste }));
-  assert.deepEqual(securite, { secure: true, require: "undefined", poste: "object" });
+  etape("connexion, ouverture sur « En direct »");
+  const securite = await win.evaluate(() => ({ secure: isSecureContext, require: typeof window.require, modele: typeof window.Modele }));
+  assert.deepEqual(securite, { secure: true, require: "undefined", modele: "object" });
   if (await win.evaluate(() => document.body.classList.contains("locked"))) {
     await win.fill("#auth-form input[name=email]", process.env.TEST_EMAIL);
     await win.fill("#auth-form input[name=password]", process.env.TEST_PASSWORD);
     await win.click("#auth-submit");
   }
   await win.waitForFunction(() => !document.body.classList.contains("locked"), null, { timeout: 30000 });
-  await win.waitForFunction(() => S.cycles.size > 0 && S.recettes && S.recettes.size > 0, null, { timeout: 60000 });
-  assert.equal(await win.evaluate(() => S.tab), "poste", "l'app s'ouvre sur le poste de perçage");
+  await win.waitForFunction(() => D.cycles.length > 0 && D.juge.size === D.cycles.length && !$("#btn-suspect").disabled, null, { timeout: 90000 });
+  assert.equal(await win.evaluate(() => pageCourante), "direct", "l'app s'ouvre sur « En direct »");
+  assert.equal(await win.evaluate(() => document.querySelectorAll("#page-probleme, .ar-tab[data-aller=probleme]").length), 0, "plus de page « Le problème »");
+  assert.equal(await win.evaluate(() => document.querySelectorAll("#page-forets, .ar-tab[data-aller=forets]").length), 0, "plus de page « Les forets »");
+  assert.equal(await win.evaluate(() => $("#alerte-donnees").textContent.trim()), "", "message d'erreur affiché");
+  await tient("direct");
+  await capture(win, "1-direct");
+  // « Percer un trou au hasard » ne tire que des trous jugés (jamais « Trou non jugé »)
+  const nonJuges = await win.evaluate(() => {
+    const vrai = rejouer, tires = [];
+    rejouer = (row) => tires.push(D.juge.get(row.key));
+    try { for (let k = 0; k < 300; k++) auHasard(false); } finally { rejouer = vrai; }
+    return tires.filter((j) => j.it.interrompu.oui || !Number.isFinite(j.d.p)).length;
+  });
+  assert.equal(nonJuges, 0, "« Percer un trou au hasard » a tiré un trou non jugé");
 
-  etape("rejeu d'un trou signalé");
-  await win.selectOption("#po-vitesse", "25");
-  await win.selectOption("#po-mode", "alerte");
-  await win.click("#po-rejouer");
-  await win.waitForSelector("#po-carte button[data-verdict]", { timeout: 90000 });
-  await capture(win, "1-decision");
-  const avant = await carte(win);
-  assert.match(avant, /Vérifiez ce trou|Premier article|Cycle interrompu/);
-  await win.keyboard.press("2");
-  await win.waitForFunction(() => /enregistré en base|gardé sur ce poste/.test(document.querySelector("#po-carte").textContent), null, { timeout: 20000 });
-  assert.match(await carte(win), /enregistré en base/, "le verdict part en base (migration verdict_trou appliquée ?)");
-  await capture(win, "2-verdict");
+  etape("page « L'analyse »");
+  await aller("analyse");
+  const analyse = await win.evaluate(() => ({
+    points: $("#nuage").data.reduce((n, t) => n + t.x.length, 0),
+    suspects: $("#nuage").data[1].x.length,
+    lignes: document.querySelectorAll("#liste tbody tr[data-key]").length,
+    causes: $("#causes").data[0].y.length,
+    hauteurNuage: $("#nuage").clientHeight,
+  }));
+  assert.ok(analyse.points > 0, "nuage vide");
+  assert.ok(analyse.suspects > 0, "aucun trou suspect sur les données synthétiques");
+  assert.equal(analyse.lignes, analyse.suspects, "la liste reprend les trous suspects du nuage");
+  assert.ok(analyse.causes > 0);
+  assert.ok(analyse.hauteurNuage > 150, "nuage écrasé : " + analyse.hauteurNuage + " px");
+  await tient("analyse");
+  await capture(win, "2-analyse");
 
-  etape("perceuse branchée sur un dossier");
-  await appli.evaluate(({ dialog }, dossier) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dossier] }); }, PERCEUSE);
-  await win.click("#po-brancher");
-  await win.waitForFunction(() => /Perceuse branchée/.test(document.querySelector("#po-perceuse").textContent), null, { timeout: 10000 });
-  const synth = path.join(RACINE, "donnees", "synthetiques");
-  const source = existsSync(synth) ? path.join(synth, readdirSync(synth).filter((f) => f.endsWith(".xls")).sort()[40]) : path.join(RACINE, "donnees", "fichier_ano.xls");
-  const essai = path.join(PERCEUSE, "DT00099 - essai automatique Ø8");
-  mkdirSync(essai);
-  copyFileSync(source, path.join(essai, "cycle.xls.part"));
-  renameSync(path.join(essai, "cycle.xls.part"), path.join(essai, "cycle.xls"));
-  await win.waitForFunction(() => {
-    const t = document.querySelector("#po-carte").textContent;
-    return /perceuse/.test(t) && !/Perçage en cours/.test(t);
-  }, null, { timeout: 60000 });
-  await capture(win, "3-perceuse");
-  const lu = await carte(win);
-  assert.match(lu, /perceuse · .*DT00099/, "le trou vient du dossier de la perceuse");
-  if (await win.$("#po-carte button[data-verdict]")) await win.keyboard.press("1");
+  etape("page « En direct » : un trou suspect, verdict de la qualité");
+  await aller("direct");
+  await win.click("#btn-suspect");
+  await win.waitForSelector("#carte button[data-verdict]", { timeout: 90000 });
+  assert.match(await texte(win, "#carte"), /Check this hole|Have this drill bit checked/);
+  assert.ok(await win.evaluate(() => $("#courbes").data[2].x.length > 0), "courbe du trou vide");
+  // ce que le modèle a vu : une ligne par couche, au moins une en cause
+  const vu = await win.evaluate(() => ({
+    titre: $("#carte .vu")?.textContent || "", lignes: document.querySelectorAll("#carte .vu li").length,
+    ecarts: document.querySelectorAll("#carte .vu li.ecart").length,
+    // la liste sous son titre, pas à côté
+    aligne: Math.abs($("#carte .vu ul").getBoundingClientRect().left - $("#carte .vu p").getBoundingClientRect().left) < 2,
+  }));
+  assert.ok(vu.aligne, "bloc « Ce que le modèle a vu » en colonnes");
+  assert.match(vu.titre, /What the model saw/);
+  assert.ok(vu.lignes >= 2, "bloc « Ce que le modèle a vu » vide");
+  assert.ok(vu.ecarts >= 1, "aucune ligne en cause pour un trou alerté");
+  await tient("direct");
+  await capture(win, "3-decision");
+  await win.click("#carte button[data-verdict=non_conforme]");
+  await win.waitForFunction(() => /saved in the database|noted on this workstation/.test($("#carte").textContent), null, { timeout: 20000 });
+  const juge = await win.evaluate(() => ({ key: D.courant.row.key, motif: D.courant.d.motif }));
+  assert.match(await texte(win, "#carte"), /saved in the database/, "le verdict (motif " + juge.motif + ") part en base (migrations verdict_trou et verdict_motifs appliquées ?)");
 
-  etape("onglet Modèle");
-  const csv = path.join(synth, "verite_terrain.csv");
-  if (existsSync(csv)) await win.evaluate((t) => { ingestCSV("verite_terrain.csv", t); refresh(); }, readFileSync(csv, "utf8"));
-  await win.evaluate(() => setTab("modele"));
-  await win.waitForSelector("#mo-go");
-  await win.selectOption("#mo-type", "logistique");
-  if (existsSync(csv)) await win.selectOption("#mo-source", "verite");
-  await win.click("#mo-go");
-  await win.waitForFunction(() => /AUC|Pas assez/.test(document.querySelector("#tab-modele").textContent), null, { timeout: 60000 });
-  await win.waitForTimeout(1000);
-  await capture(win, "4-modele", true);
-  if (existsSync(csv)) assert.match(await win.textContent("#mo-kpis"), /AUC hors pli/);
+  etape("page « L'historique » : le trou vérifié, un verdict depuis la liste, la boucle");
+  await win.click("#vers-historique");
+  await win.waitForTimeout(400);
+  assert.equal(await win.evaluate(() => pageCourante), "historique");
+  const tete = await win.evaluate(() => ({ filtre: D.filtre, cle: $("#historique tbody tr[data-key]")?.dataset.key, frais: $("#historique tbody tr[data-key]")?.className }));
+  assert.deepEqual(tete, { filtre: "verifies", cle: juge.key, frais: "frais" }, "le trou vérifié arrive en tête des vérifiés");
+  assert.match(await texte(win, "#boucle"), /Alert reliability/);
+  assert.match(await texte(win, "#boucle"), /The model learns/);
+  await win.click("#filtres [data-filtre=a_verifier]");
+  const avant = await win.evaluate(() => {
+    const tr = document.querySelector("#historique tbody tr[data-key]");
+    return { cle: tr && tr.dataset.key, n: document.querySelectorAll("#historique tbody tr[data-key]").length };
+  });
+  assert.ok(avant.cle, "aucune alerte à vérifier");
+  await win.click('#historique tr[data-key="' + avant.cle + '"] button[data-juger=conforme]');
+  await win.waitForFunction((k) => D.verdicts.has(k), avant.cle, { timeout: 20000 });
+  const apres = await win.evaluate((k) => ({ v: D.verdicts.get(k), n: document.querySelectorAll("#historique tbody tr[data-key]").length }), avant.cle);
+  assert.equal(apres.v.verdict, "conforme");
+  assert.ok(apres.v.enBase, "le verdict donné depuis la liste part en base");
+  assert.equal(apres.n, avant.n - 1, "le trou vérifié quitte la liste « À vérifier »");
+  await tient("historique");
+  await capture(win, "4-historique");
+  await win.keyboard.press("ArrowLeft");
+  assert.equal(await win.evaluate(() => pageCourante), "direct", "la flèche ← revient à la page précédente");
+
+  etape("un trou de la liste rejoué d'un clic");
+  await aller("analyse");
+  const cle = await win.evaluate(() => document.querySelector("#liste tbody tr[data-key]:last-child").dataset.key);
+  await win.click("#liste tbody tr[data-key]:last-child");
+  await win.waitForFunction((k) => pageCourante === "direct" && D.courant && D.courant.row.key === k && D.courant.phase !== "percage", cle, { timeout: 90000 });
+  assert.notEqual(await win.evaluate(() => D.courant.phase), "erreur");
+  await capture(win, "5-rejeu");
+
+  etape("chaque page tient dans la plus petite fenêtre (1024 × 700)");
+  await taille(1024, 700);
+  for (const nom of PAGES) {
+    await aller(nom);
+    await tient(nom);
+    await capture(win, "6-petit-" + nom);
+  }
 
   assert.deepEqual(erreurs, [], "erreurs de page ou violations de CSP");
   console.log("✓ parcours complet · captures dans " + SORTIE);
