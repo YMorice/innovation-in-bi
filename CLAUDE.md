@@ -48,8 +48,12 @@ Mode d'emploi pour Yann : `README.md`.
   `enregistrer_verdict`, puis « Voir l'historique ») ; **L'historique** (demandé par Yann le
   2026-12-07 : tous les trous, filtres À vérifier / Vérifiés / Tous, verdict en un clic sur
   n'importe quel trou ; panneau « L'amélioration continue » : fiabilité des alertes avec
-  intervalle de Wilson, boucle en 4 temps, « Le modèle apprend » = `cycleDeVie` sur les
-  verdicts, affiché seulement : le poste garde le score statistique). Verdicts lus dans
+  intervalle de Wilson, boucle en 3 temps (Arion alerte, la Qualité tranche, « The model
+  learns ») ; le 3e = `cycleDeVie` sur les verdicts, montré en clair (réécrit le 2026-12-08,
+  Yann le trouvait illisible) : tant qu'il manque des problèmes confirmés, combien il en
+  manque ; ensuite un tableau des modèles rejoués sur les trous récents (problèmes vus,
+  fausses alertes). Affiché seulement : le poste garde le score statistique, changer de
+  modèle reste une décision des Méthodes. Verdicts lus dans
   `v_verdict_dernier` ; si la base n'a pas la table ou refuse le verdict (motif hors de la
   contrainte), il est gardé sur le poste (`localStorage`, clé `arion.verdicts.<url>`) ;
   **L'analyse** (nuage des trous laissés passer selon leur

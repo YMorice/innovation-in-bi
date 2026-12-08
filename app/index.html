@@ -177,6 +177,15 @@ main::after { left: auto; right: max(12px, calc((100% - var(--colonne)) / 2)); }
 .fiabilite { display: grid; gap: var(--space-1); padding: var(--space-3); background: var(--surface-2); }
 .fiabilite p { margin: 0; font-size: 13px; line-height: 19px; color: var(--text-2); }
 .apprend .ar-progress { width: 100%; margin-top: var(--space-1); }
+.duel { width: 100%; border-collapse: collapse; margin-top: 4px; font-size: 12px; line-height: 16px; color: var(--text-2); }
+.duel th { text-align: right; padding: 4px 0 4px 8px; font-family: var(--font-mono); font-size: 10px; font-weight: 400; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--grid); }
+.duel th:first-child, .duel td:first-child { text-align: left; padding-left: 0; }
+.duel td { text-align: right; padding: 5px 0 5px 8px; border-bottom: 1px solid var(--grid); font-family: var(--font-mono); white-space: nowrap; }
+.duel td:first-child { font-family: var(--font-sans); white-space: normal; }
+.duel td b { font-weight: 600; color: var(--text); }
+.duel tr.retenu td { background: var(--signal-soft); }
+.duel tr.retenu td:first-child { box-shadow: inset 2px 0 var(--signal); padding-left: 8px; }
+.duel__verdict { margin: 4px 0 0; color: var(--text-2); }
 
 #alerte-donnees:empty { display: none; }
 .toast {
@@ -253,8 +262,8 @@ main::after { left: auto; right: max(12px, calc((100% - var(--colonne)) / 2)); }
     <header>
       <div class="cotes"><span class="mono">02</span><span class="mono">History · Quality verdicts</span></div>
       <h2>Every hole, <span>and what Quality said about it.</span></h2>
-      <p>The model flags, Quality checks, and every verdict goes back to the model: it measures its reliability and becomes
-        a label to train it. Check a hole here, or click its row to replay it.</p>
+      <p>Arion flags, Quality checks, and every verdict goes back to Arion: it tells how often the alerts are right, and it
+        scores rival models. Check a hole here, or click its row to replay it.</p>
     </header>
     <div class="historique remplit">
       <div class="ar-tile colonne">
@@ -277,7 +286,8 @@ main::after { left: auto; right: max(12px, calc((100% - var(--colonne)) / 2)); }
       <div class="cotes"><span class="mono">03</span><span class="mono">Analysis · holes within parameters</span></div>
       <h2>Holes let through, <span>yet suspect.</span></h2>
       <p>Each dot is a hole drilled within parameters, placed by its largest deviation from the reference of its recipe.
-        Above the threshold, it no longer looks like the holes before it: the drill did not see it. Click a hole to replay it.</p>
+        <b id="nb-alertes"></b> dots above the line, diamonds for thickness or duration (not on this scale), squares
+        for a drill wearing fast. Rings: rest of a series already flagged, no new alert. Click a hole to replay it.</p>
     </header>
     <div class="analyse remplit">
       <div class="ar-tile colonne"><div class="trace" id="nuage"></div></div>
@@ -521,31 +531,50 @@ const raisonPrincipale = (d) => (d.raisons || []).find((r) => !/^The previous ho
 // ---------------------------------------------------------------- les trous suspects
 function rendreSuspects() {
   const C = couleurs(), seuil = D.modele.seuil;
+  // La ligne d'alerte de cette échelle : un écart au-delà de zHorsDomaine (6 σ) alerte déjà,
+  // même sous le seuil du score (fixé par le budget d'alertes) ; on trace le plus bas des deux.
+  const ligne = Math.min(seuil, Number.isFinite(D.modele.zHorsDomaine) ? D.modele.zHorsDomaine : seuil);
   const pts = D.cycles.map((row) => ({ row, ...D.juge.get(row.key) })).filter((p) => p.d && !p.it.interrompu.oui && Number.isFinite(p.d.p));
   pts.forEach((p, i) => { p.i = i + 1; });
   // les écarts extrêmes écraseraient le nuage : au-delà du plafond, le point est posé au bord (triangle)
   const tri = pts.map((p) => p.d.p).sort((a, b) => a - b);
-  const plafond = Math.max(seuil * 3, M.quantile(tri, 0.99) || 0);
-  const trace = (liste, nom, couleur, taille) => ({
+  const plafond = Math.max(ligne * 3, M.quantile(tri, 0.99) || 0);
+  const trace = (liste, nom, couleur, taille, forme = "circle", creux = false) => ({
     type: "scattergl", mode: "markers", name: nom,
     x: liste.map((p) => p.i), y: liste.map((p) => Math.min(p.d.p, plafond)),
     customdata: liste.map((p) => p.row.key),
     text: liste.map((p) => esc(p.row.source_file) + "<br>" + heure(p.row.started_at) + " · " + esc(rcode(p.row.recette)) + "<br>deviation " + nf(p.d.p, 1) + " σ" +
-      (estSuspect(p.d) ? "<br>" + esc(cause(p.d)) : "")),
+      (p.d.alerte || estSuspect(p.d) ? "<br>" + esc(M.MOTIFS[p.d.motif] || "") + (p.d.motif === "epaisseur" || p.d.motif === "usure" ? "" : "<br>" + esc(cause(p.d))) : "")),
     hovertemplate: "%{text}<extra></extra>",
-    marker: { color: couleur, size: taille, symbol: liste.map((p) => (p.d.p > plafond ? "triangle-up" : "circle")), line: { width: 0 } },
+    marker: { color: couleur, size: taille, symbol: liste.map((p) => (p.d.p > plafond ? "triangle-up" : forme) + (creux ? "-open" : "")),
+      line: { width: creux ? 1.5 : 0, color: couleur } },
   });
-  const sus = pts.filter((p) => estSuspect(p.d)), calmes = pts.filter((p) => !estSuspect(p.d));
+  // Chaque alerte en rouge plein, une forme par raison, pour que le compte tombe juste avec
+  // l'historique : l'écart au-dessus de la ligne ; l'épaisseur percée (totale, ou couche bien
+  // trop mince) ou une étape trop courte, que cette échelle (les dépassements) ne mesure pas,
+  // d'où des alertes sous la ligne ; le foret qui s'use vite (alerte sur le foret, posée sur un
+  // de ses trous). Anneau : trou suivant d'une série déjà signalée, sans nouvelle alerte.
+  const sus = pts.filter((p) => estSuspect(p.d));
+  const calmes = pts.filter((p) => !estSuspect(p.d) && !p.d.alerte);
+  const enSerie = sus.filter((p) => !p.d.alerte);
+  const parEcart = sus.filter((p) => p.d.alerte && p.d.p > ligne);
+  const parEpaisseur = sus.filter((p) => p.d.alerte && p.d.p <= ligne);
+  const parUsure = pts.filter((p) => p.d.alerte && p.d.motif === "usure");
+  const n = (nom, liste) => nom + " (" + nf(liste.length, 0) + ")";
+  $("#nb-alertes").textContent = nf(parEcart.length + parEpaisseur.length + parUsure.length, 0) + " alerts:";
   Plotly.react($("#nuage"), [
-    { ...trace(calmes, "Holes without alert", C.muted, 5), opacity: 0.45 },
-    trace(sus, "Suspect holes", C.signal, 9),
+    { ...trace(calmes, "No alert", C.muted, 5), opacity: 0.45 },
+    trace(enSerie, n("Series, no new alert", enSerie), C.signal, 8, "circle", true),
+    trace(parUsure, n("Drill wear", parUsure), C.signal, 9, "square"),
+    trace(parEpaisseur, n("Thickness or duration", parEpaisseur), C.signal, 9, "diamond"),
+    trace(parEcart, n("Above the line", parEcart), C.signal, 9),
   ], layout({
     margin: { l: 56, r: 16, t: 36, b: 44 }, showlegend: true, hovermode: "closest",
     xaxis: Arion.plotly.axis({ title: { text: "Holes in drilling order" }, zeroline: false }),
     yaxis: Arion.plotly.axis({ title: { text: "Largest deviation from reference · σ" }, rangemode: "tozero", range: [0, plafond * 1.06] }),
-    shapes: [{ type: "line", xref: "paper", x0: 0, x1: 1, y0: seuil, y1: seuil, line: { color: C.signal, width: 1.5, dash: "dash" } }],
-    annotations: [{ xref: "paper", x: 1, y: seuil, xanchor: "right", yanchor: "bottom", showarrow: false,
-      text: "alert threshold · " + nf(seuil, 1) + " σ", font: { size: 11, color: C.signal } }],
+    shapes: [{ type: "line", xref: "paper", x0: 0, x1: 1, y0: ligne, y1: ligne, line: { color: C.signal, width: 1.5, dash: "dash" } }],
+    annotations: [{ xref: "paper", x: 1, y: ligne, xanchor: "right", yanchor: "bottom", showarrow: false,
+      text: "alert line · " + nf(ligne, 1) + " σ", font: { size: 11, color: C.signal } }],
   }), PCONF);
   $("#nuage").on("plotly_click", (e) => { const k = e.points?.[0]?.customdata; if (k) rejouerCle(k); });
 
@@ -773,7 +802,7 @@ function rendreCarte() {
     el.innerHTML = '<div class="carte"><span class="ar-status ar-status--' + cls + '">' + ico(v.verdict === "conforme" ? "circle-check" : v.verdict === "non_conforme" ? "octagon-x" : "triangle-alert") +
       LIB_VERDICT[v.verdict] + "</span><h3>Verdict " + (v.enBase ? "saved" : "noted") + "</h3><p>" +
       (v.verdict === "non_conforme" ? "The hole goes to rework, before the fastener is installed." : v.verdict === "escalade" ? "Maintenance checks the drill bit and the drill." : "The hole moves on through the routing.") +
-      " This verdict becomes a label to measure and train the model.</p>" + '<div class="meta"><span><b>Status</b> ' + esc(v.envoi) + "</span></div>" +
+      " Arion uses it to score its alerts and to test rival models (History page).</p>" + '<div class="meta"><span><b>Status</b> ' + esc(v.envoi) + "</span></div>" +
       '<button class="ar-btn" id="vers-historique" data-aller="historique">View history' + ico("arrow-right") + "</button></div>";
     return;
   }
@@ -940,41 +969,60 @@ function apprentissage() {
 }
 function rendreBoucle(tous) {
   const alertes = tous.filter((x) => x.d?.alerte);
+  const usure = alertes.filter((x) => x.d.motif === "usure").length;
   const verifiees = alertes.filter((x) => x.v);
   const nb = (verdict) => verifiees.filter((x) => x.v.verdict === verdict).length;
   const nNon = nb("non_conforme"), nEsc = nb("escalade"), fausses = nb("conforme"), confirmees = nNon + nEsc;
   const manques = tous.filter((x) => !x.d?.alerte && x.v && x.v.verdict !== "conforme").length;
-  const etiquettes = tous.filter((x) => x.v).length;
   const seg = (n, coul) => (n && alertes.length ? '<i style="width:' + ((100 * n) / alertes.length).toFixed(2) + "%;background:" + coul + '"></i>' : "");
   const leg = (coul, t) => '<span><i style="background:' + coul + '"></i>' + t + "</span>";
   const C = { nok: css("--critical"), esc: css("--warning"), ok: css("--good"), att: css("--grid") };
-  const r = apprentissage(), min = M.PARAMS.minDefautsDuel;
-  const k = r ? r.duel[0].defauts || 0 : 0;
-  const texteApprend = !r ? "The model lifecycle could not run."
-    : k < min ? plural(min - k, "more confirmed defect") + " among the last " + nf(r.nRecents, 0) +
-      " holes, and a model trained on your verdicts will compete with the statistical score."
-    : r.change ? esc(r.raison[0].toUpperCase() + r.raison.slice(1)) + " than the statistical score: Methods can adopt it."
-    : "Competing on the last " + nf(r.nRecents, 0) + " holes, the statistical score remains the best: it is kept.";
   const fiab = verifiees.length ? confirmees / verifiees.length : null;
   const [bas, haut] = M.wilson(confirmees, verifiees.length);
+  const r = apprentissage(), min = M.PARAMS.minDefautsDuel;
+  const k = r ? r.duel[0].defauts || 0 : 0;
+  // 3. le duel : chaque modèle, appris sur les trous d'avant, rejoué sur les trous récents vérifiés
+  const NOM_DUEL = {
+    ecart: ["Current model", "statistical score"],
+    foret: ["Isolation Forest", "Isolation Forest"],
+    logistique: ["Regression on verdicts", "regression on verdicts"],
+  };
+  let duel;
+  if (!r) duel = '<div class="detail">The comparison could not run.</div>';
+  else if (k < min) duel = '<div class="detail">Two rival models train in the background, one of them on Quality’s verdicts. ' +
+      "They are compared with the current model once Quality has confirmed " + plural(min, "problem") +
+      " among the last " + nf(r.nRecents, 0) + " holes: " + nf(min - k, 0) + " more needed." +
+      '<span class="ar-progress"><span style="width:' + Math.round((100 * Math.min(k, min)) / min) + '%"></span></span></div>';
+  else {
+    const retenu = r.modele.type;
+    duel = '<div class="detail">Each model replayed on the last ' + nf(r.nRecents, 0) + " holes: problems caught, false alarms." +
+      '<table class="duel"><thead><tr><th>Model</th><th>Caught</th><th>False alarms</th></tr></thead><tbody>' +
+      r.duel.filter((m) => m.disponible).map((m) =>
+        '<tr class="' + (m.type === retenu ? "retenu" : "") + '"><td><b>' + NOM_DUEL[m.type][0] + "</b></td>" +
+        "<td>" + nf(m.vus, 0) + " of " + nf(m.defauts, 0) + "</td><td>" + nf(m.fausses, 0) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      '<p class="duel__verdict">' + (r.change
+        ? "The " + esc(NOM_DUEL[retenu][1]) + " rival does better. The Methods team can switch to it; until then, the workstation keeps the current model."
+        : "No rival does better: the current model stays.") + "</p></div>";
+  }
   $("#boucle").innerHTML =
-    '<div class="ar-tile__head"><div class="ar-tile__titles"><h3 class="ar-tile__title">Continuous improvement</h3><p class="ar-tile__desc">Every verdict closes the loop.</p></div></div>' +
+    '<div class="ar-tile__head"><div class="ar-tile__titles"><h3 class="ar-tile__title">Continuous improvement</h3><p class="ar-tile__desc">Each verdict makes the alerts better.</p></div></div>' +
     '<div class="fiabilite"><span class="ar-label">Alert reliability</span><span class="ar-kpi__value">' +
       (fiab == null ? "—" : nf(100 * fiab, 0) + '<span class="ar-kpi__unit">%</span>') + "</span><p>" +
-      (fiab == null ? "The share of alerts that were real problems, measured from the first checked alert."
+      (fiab == null ? "The share of alerts that were real problems. It appears with the first checked alert."
         : "of checked alerts were real problems (" + nf(confirmees, 0) + " of " + nf(verifiees.length, 0) + ")" +
           (verifiees.length >= 5 ? ": between " + nf(100 * bas, 0) + "% and " + nf(100 * haut, 0) + "% (95% confidence)." : ". It sharpens with every verdict.")) +
       "</p></div>" +
     "<ol>" +
-    '<li><b>The model alerts</b><span class="n">' + nf(alertes.length, 0) + '</span><div class="detail">holes sent to Quality, only one per series of deviations</div></li>' +
-    '<li><b>Quality checks</b><span class="n">' + nf(verifiees.length, 0) + " / " + nf(alertes.length, 0) + '</span><div class="detail">' +
+    '<li><b>Arion alerts</b><span class="n">' + nf(alertes.length, 0) + '</span><div class="detail">' +
+      (usure ? plural(alertes.length - usure, "hole") + " to Quality, " + plural(usure, "drill bit") + " to Maintenance. "
+        : "Holes sent to Quality. ") + "One alert per series of deviations.</div></li>" +
+    '<li><b>Quality gives a verdict</b><span class="n">' + nf(verifiees.length, 0) + " / " + nf(alertes.length, 0) + '</span><div class="detail">' +
       '<span class="barre">' + seg(nNon, C.nok) + seg(nEsc, C.esc) + seg(fausses, C.ok) + "</span>" +
-      '<span class="legende">' + leg(C.nok, "non-conforming " + nNon) + leg(C.esc, "maintenance " + nEsc) + leg(C.ok, "conforming " + fausses) + leg(C.att, "to check " + (alertes.length - verifiees.length)) + "</span></div></li>" +
-    '<li><b>The verdict becomes a label</b><span class="n">' + nf(etiquettes, 0) + '</span><div class="detail">' +
-      plural(confirmees, "confirmed defect") + ", " + plural(fausses, "false alarm") +
-      (manques ? ", " + plural(manques, "defect") + " found without a model alert" : "") + "</div></li>" +
-    '<li class="apprend"><b>The model learns</b><span class="n">' + nf(Math.min(k, min), 0) + " / " + nf(min, 0) + '</span><div class="detail">' + texteApprend +
-      '<span class="ar-progress"><span style="width:' + Math.round((100 * Math.min(k, min)) / min) + '%"></span></span></div></li>' +
+      '<span class="legende">' + leg(C.nok, "non-conforming " + nNon) + leg(C.esc, "maintenance " + nEsc) + leg(C.ok, "conforming " + fausses) + leg(C.att, "to check " + (alertes.length - verifiees.length)) + "</span>" +
+      plural(confirmees, "real problem") + ", " + plural(fausses, "false alarm") +
+      (manques ? ", " + plural(manques, "problem") + " found without an alert" : "") + ".</div></li>" +
+    '<li class="apprend"><b>The model learns</b><span class="n">' + nf(Math.min(k, min), 0) + " / " + nf(min, 0) + "</span>" + duel + "</li>" +
     "</ol>";
 }
 

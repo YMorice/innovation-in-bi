@@ -88,7 +88,8 @@ try {
   await aller("analyse");
   const analyse = await win.evaluate(() => ({
     points: $("#nuage").data.reduce((n, t) => n + t.x.length, 0),
-    suspects: $("#nuage").data[1].x.length,
+    // les trous suspects : tous les points rouges sauf l'usure (alerte sur le foret, pas sur le trou)
+    suspects: $("#nuage").data.slice(1).filter((t) => !/^Drill wear/.test(t.name)).reduce((n, t) => n + t.x.length, 0),
     lignes: document.querySelectorAll("#liste tbody tr[data-key]").length,
     causes: $("#causes").data[0].y.length,
     hauteurNuage: $("#nuage").clientHeight,

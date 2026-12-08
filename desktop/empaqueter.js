@@ -85,7 +85,11 @@ async function principal() {
   // bibliothèques servies à la page : les chemins path.join(NM, …) de main.js
   const main = fs.readFileSync(path.join(ICI, "main.js"), "utf8");
   const libs = [...main.matchAll(/path\.join\(NM, ([^)]+)\)/g)].map((m) => [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]));
-  if (libs.length < 3) throw new Error("bibliothèques de main.js introuvables (VENDOR)");
+  // autant de bibliothèques que de copies "vendor/…" déclarées dans CDN (2 depuis le retrait
+  // de la locale française de Plotly) : un seuil fixe cassait l'empaquetage à chaque retrait
+  const attendues = new Set([...main.matchAll(/"vendor\/([^"]+)"/g)].map((m) => m[1])).size;
+  if (!libs.length || libs.length !== attendues)
+    throw new Error("bibliothèques de main.js introuvables (VENDOR : " + libs.length + ", CDN : " + attendues + ")");
   for (const parts of libs) {
     const dst = path.join(code, "node_modules", ...parts);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
