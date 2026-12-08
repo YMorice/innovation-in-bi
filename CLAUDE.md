@@ -19,7 +19,8 @@ Mode d'emploi pour Yann : `README.md`.
   `site/dist/`. En local : `cd site && npm install && npm run build && npm run preview`.
   Son `ignore` lance le build seulement si `site/`, `app/` ou le `netlify.toml` racine ont
   changé : sans lui, Netlify annule tout commit qui ne touche pas `site/` (dossier de base).
-  Un nouveau dossier dont dépend le site doit y être ajouté.
+  Il construit aussi quand Netlify n'a plus de cache (il compare alors le commit à lui-même :
+  build annulé le 2026-12-08). Un nouveau dossier dont dépend le site doit y être ajouté.
 - `app/index.html` : **l'app unique, en trois pages plein écran sans défilement** (servie
   sous `/app/`, voir `site/`, et par l'app de bureau). Réécrite le 2026-12-07 pour la
   présentation du projet de groupe : elle ne montre que le problème, sans rien qui disperse
